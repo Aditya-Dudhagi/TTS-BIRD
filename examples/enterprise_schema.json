@@ -1,0 +1,161 @@
+{
+  "db_id": "enterprise_crm_erp",
+  "description": "Enterprise Resource Planning and Customer Relationship Management Database",
+  "tables": {
+    "users": {
+      "description": "Core registered users and client accounts",
+      "columns": [
+        {"name": "user_id", "data_type": "INTEGER", "is_primary_key": true, "description": "Unique identifier for client/user"},
+        {"name": "email", "data_type": "VARCHAR(255)", "description": "Primary account email"},
+        {"name": "full_name", "data_type": "VARCHAR(120)", "description": "Customer legal name"},
+        {"name": "account_status", "data_type": "VARCHAR(50)", "description": "Status: active, suspended, closed"},
+        {"name": "created_at", "data_type": "TIMESTAMP", "description": "Registration timestamp"}
+      ]
+    },
+    "user_profiles": {
+      "description": "Demographic and contact information for users",
+      "columns": [
+        {"name": "profile_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "user_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "users.user_id"},
+        {"name": "phone_number", "data_type": "VARCHAR(50)", "description": "Direct contact phone number"},
+        {"name": "billing_address", "data_type": "TEXT", "description": "Physical billing address"},
+        {"name": "country", "data_type": "VARCHAR(100)", "description": "Country of residence"}
+      ]
+    },
+    "user_payments": {
+      "description": "Processed monetary transactions, charges, and customer spend payments",
+      "columns": [
+        {"name": "payment_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "user_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "users.user_id"},
+        {"name": "payment_method_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "payment_methods.method_id"},
+        {"name": "amount_paid", "data_type": "DECIMAL(12,2)", "description": "Actual money spent and paid by customer"},
+        {"name": "currency", "data_type": "VARCHAR(10)", "description": "Currency code e.g. USD, EUR"},
+        {"name": "payment_status", "data_type": "VARCHAR(50)", "description": "Status: success, pending, failed, refunded"},
+        {"name": "transaction_date", "data_type": "TIMESTAMP", "description": "Timestamp of charge"}
+      ]
+    },
+    "payment_methods": {
+      "description": "Stored cards, bank accounts, and digital wallets",
+      "columns": [
+        {"name": "method_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "user_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "users.user_id"},
+        {"name": "method_type", "data_type": "VARCHAR(50)", "description": "credit_card, paypal, ach_transfer"},
+        {"name": "card_last4", "data_type": "CHAR(4)"},
+        {"name": "is_default", "data_type": "BOOLEAN"}
+      ]
+    },
+    "user_subscriptions": {
+      "description": "Recurring SaaS contract memberships and renewals",
+      "columns": [
+        {"name": "subscription_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "user_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "users.user_id"},
+        {"name": "plan_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "plans.plan_id"},
+        {"name": "subscription_status", "data_type": "VARCHAR(50)", "description": "active, cancelled, expired, trialing"},
+        {"name": "start_date", "data_type": "DATE"},
+        {"name": "renewal_date", "data_type": "DATE"}
+      ]
+    },
+    "plans": {
+      "description": "Available subscription tiers and recurring rate definitions",
+      "columns": [
+        {"name": "plan_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "plan_name", "data_type": "VARCHAR(100)", "description": "Starter, Professional, Enterprise tier"},
+        {"name": "monthly_price", "data_type": "DECIMAL(10,2)", "description": "Cost per month in USD"},
+        {"name": "seat_limit", "data_type": "INTEGER"}
+      ]
+    },
+    "invoices": {
+      "description": "Billed invoices generated for subscription cycles",
+      "columns": [
+        {"name": "invoice_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "subscription_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "user_subscriptions.subscription_id"},
+        {"name": "total_invoiced_amount", "data_type": "DECIMAL(12,2)", "description": "Total amount billed on the invoice"},
+        {"name": "paid_status", "data_type": "VARCHAR(50)", "description": "paid, unpaid, overdue, void"},
+        {"name": "invoice_date", "data_type": "DATE"}
+      ]
+    },
+    "orders": {
+      "description": "E-commerce purchases placed by users",
+      "columns": [
+        {"name": "order_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "user_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "users.user_id"},
+        {"name": "order_status", "data_type": "VARCHAR(50)", "description": "fulfilled, pending, cancelled, shipped"},
+        {"name": "total_order_cost", "data_type": "DECIMAL(12,2)"},
+        {"name": "placed_at", "data_type": "TIMESTAMP"}
+      ]
+    },
+    "order_items": {
+      "description": "Line items associated with each customer order",
+      "columns": [
+        {"name": "order_item_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "order_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "orders.order_id"},
+        {"name": "product_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "products.product_id"},
+        {"name": "quantity", "data_type": "INTEGER"},
+        {"name": "unit_price", "data_type": "DECIMAL(10,2)"}
+      ]
+    },
+    "products": {
+      "description": "Merchandise catalog and item specifications",
+      "columns": [
+        {"name": "product_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "product_name", "data_type": "VARCHAR(255)", "description": "Item title"},
+        {"name": "category_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "categories.category_id"},
+        {"name": "sku", "data_type": "VARCHAR(100)"},
+        {"name": "base_price", "data_type": "DECIMAL(10,2)"}
+      ]
+    },
+    "categories": {
+      "description": "Product taxonomy and departmental groupings",
+      "columns": [
+        {"name": "category_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "category_name", "data_type": "VARCHAR(100)"},
+        {"name": "department", "data_type": "VARCHAR(100)"}
+      ]
+    },
+    "customer_churn_logs": {
+      "description": "Cancellation logs, churn records, and customer attrition exit surveys",
+      "columns": [
+        {"name": "churn_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "user_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "users.user_id"},
+        {"name": "cancellation_reason", "data_type": "TEXT", "description": "Why client cancelled or churned"},
+        {"name": "churn_date", "data_type": "DATE", "description": "Effective attrition date"},
+        {"name": "would_recommend", "data_type": "BOOLEAN"}
+      ]
+    },
+    "support_tickets": {
+      "description": "Customer service inquiries, complaints, and help desk tickets",
+      "columns": [
+        {"name": "ticket_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "user_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "users.user_id"},
+        {"name": "agent_id", "data_type": "INTEGER", "is_foreign_key": true, "foreign_key_to": "support_agents.agent_id"},
+        {"name": "ticket_priority", "data_type": "VARCHAR(20)", "description": "low, medium, high, urgent"},
+        {"name": "issue_summary", "data_type": "VARCHAR(255)"},
+        {"name": "resolved_at", "data_type": "TIMESTAMP"}
+      ]
+    },
+    "support_agents": {
+      "description": "Customer support staff and technical representatives",
+      "columns": [
+        {"name": "agent_id", "data_type": "INTEGER", "is_primary_key": true},
+        {"name": "agent_name", "data_type": "VARCHAR(120)"},
+        {"name": "agent_email", "data_type": "VARCHAR(255)"}
+      ]
+    }
+  },
+  "foreign_keys": [
+    {"from_table": "user_profiles", "from_column": "user_id", "to_table": "users", "to_column": "user_id"},
+    {"from_table": "user_payments", "from_column": "user_id", "to_table": "users", "to_column": "user_id"},
+    {"from_table": "user_payments", "from_column": "payment_method_id", "to_table": "payment_methods", "to_column": "method_id"},
+    {"from_table": "payment_methods", "from_column": "user_id", "to_table": "users", "to_column": "user_id"},
+    {"from_table": "user_subscriptions", "from_column": "user_id", "to_table": "users", "to_column": "user_id"},
+    {"from_table": "user_subscriptions", "from_column": "plan_id", "to_table": "plans", "to_column": "plan_id"},
+    {"from_table": "invoices", "from_column": "subscription_id", "to_table": "user_subscriptions", "to_column": "subscription_id"},
+    {"from_table": "orders", "from_column": "user_id", "to_table": "users", "to_column": "user_id"},
+    {"from_table": "order_items", "from_column": "order_id", "to_table": "orders", "to_column": "order_id"},
+    {"from_table": "order_items", "from_column": "product_id", "to_table": "products", "to_column": "product_id"},
+    {"from_table": "products", "from_column": "category_id", "to_table": "categories", "to_column": "category_id"},
+    {"from_table": "customer_churn_logs", "from_column": "user_id", "to_table": "users", "to_column": "user_id"},
+    {"from_table": "support_tickets", "from_column": "user_id", "to_table": "users", "to_column": "user_id"},
+    {"from_table": "support_tickets", "from_column": "agent_id", "to_table": "support_agents", "to_column": "agent_id"}
+  ]
+}
