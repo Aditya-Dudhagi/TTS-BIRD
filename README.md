@@ -92,54 +92,93 @@ This architecture implements a deterministic gatekeeper before SQL generation:
 
 ---
 
+## 🏛️ Component 2: DecoSearch (SQLite Execution Layer)
+
+For queries routed to **DecoSearch** ($\Delta \ge \tau$), Component 2 executes a zero-shot, complexity-gated SQL generation pipeline integrated with Python's native `sqlite3` connector for sub-millisecond local execution verification (matching Spider and BIRD benchmark requirements).
+
+### 1. Context Ingestion & Dynamic SQLite DDL Prompt Construction
+- **Input:** User natural language query + winning Subgraph $S_1$ from Component 1 (including Steiner Tree bridge tables, surviving Step 2.5 columns, and LSH-matched cell values).
+- **Action:** Serializes the pruned schema into clean SQLite-dialect Partial DDL, strictly omitting columns pruned in Component 1 to prevent attention dilution and hallucinated joins.
+
+### 2. The LLM Judger (Complexity Routing)
+- **Role:** Evaluates whether the query is structurally flat (single table, basic filtering, 1-hop join) or structurally deep (multi-hop joins, nested subqueries, conflicting aggregation grains).
+- **Execution:** Zero-shot prompt with greedy decoding ($T=0$) via `openai/gpt-oss-20b` into strict JSON `{"needs_decomposition": true/false, "reasoning": "..."}`.
+- **Routing:**
+  - `needs_decomposition: false` $\rightarrow$ Route to **Branch A** (Single-Pass Direct Generation).
+  - `needs_decomposition: true` $\rightarrow$ Route to **Branch B** (DAG Decomposition).
+
+### 3. Branch A: Single-Pass Direct Generation (No Best-of-N)
+- **Generation:** Single-shot generation via `openai/gpt-oss-20b` ($T=0$) with SQLite dialect rules (case-insensitivity via `LOWER()`/`LIKE`, explicit `JOIN ... ON`).
+- **Immediate Verification:** Immediately executed against the local `.sqlite` benchmark database.
+- **Zero-Retry Triage:**
+  - **Pass:** `cursor.execute(query)` runs cleanly without error $\rightarrow$ Exit directly and return results in < 1 ms.
+  - **Fail:** Throws database engine error (`no such column`, syntax error) $\rightarrow$ Zero direct retries; immediately escalate query to **Branch B** (DAG Decomposer).
+
+### 4. Branch B: DAG Decomposition (Structured Reasoning)
+- **Role:** Handles queries flagged as complex by the Judger or failed by Branch A's SQLite triage.
+- **Mechanism:** Reasoning model `qwen/qwen3.8-27b` decomposes natural language logic into an atomic Directed Acyclic Graph (DAG) with mandatory identifier passing (`@[node_id]`).
+- **CTE Assembly:** Compiles DAG nodes into cohesive SQLite Common Table Expressions (CTEs):
+  - **Node 1 (Base Filter):** Intermediate virtual table for entities and date ranges.
+  - **Node 2 (Aggregation/Join):** Aggregate target metrics over filtered records.
+  - **Node 0 (Root Final Projection):** Final SELECT combining CTEs and constraints.
+
+### 5. Local Execution & Topology Refiner Loop
+- **Environment:** Built-in `sqlite3` connector against local benchmark `.sqlite` database files.
+- **Verification & Traceback Interception:** Executes DAG query against SQLite. If an engine error occurs, intercepts the raw traceback (e.g. `sqlite3.OperationalError`).
+- **Budget Cap:** Hard termination cap of **2 refinement iterations**.
+- **Spider-Agent Escalation:** If execution still fails after 2 repairs, halts and escalates to **Spider-Agent**, locking and preserving the exact $S_1$ subgraph tables without restarting schema retrieval.
+
+---
+
 ## 📂 Project Structure
 
 ```
 TextToSQL-BEproj/
 ├── pyproject.toml                         # Project package specification
-├── requirements.txt                      # Dependencies
+├── requirements.txt                      # Dependencies (numpy, pydantic, rank-bm25, groq)
 ├── README.md                             # Architecture documentation
 ├── src/
-│   └── confidence_pruner/
-│       ├── __init__.py                   # Top-level exports
-│       ├── types.py                      # ColumnPruningResult, PruningResult, RoutingDecision
-│       ├── pipeline.py                   # ConfidenceGatedPruner orchestrator
-│       ├── schema/
-│       │   ├── models.py                 # DatabaseSchema, TableMetadata, ColumnMetadata
-│       │   └── loader.py                 # Enterprise JSON & Spider/BIRD format loader
-│       ├── search/
-│       │   ├── bm25_retriever.py         # BM25 sparse retrieval
-│       │   ├── dense_retriever.py        # Dense Bi-Encoders (BGE-M3, OpenAI, Fast)
-│       │   └── hybrid_fusion.py          # RRF with Dynamic Knee Cutoff
-│       ├── graph/
-│       │   ├── kmb_steiner.py            # KMB 2-approximation Steiner Tree (w=1)
-│       │   ├── fk_graph.py               # Schema FK Graph with uniform weights
-│       │   └── subgraphs.py              # Competing join path cluster extractor
-│       ├── pruning/
-│       │   └── column_pruner.py          # Step 2.5: Intra-table column pruner (PK/FK immunity)
-│       ├── reranker/
-│       │   └── cross_encoder.py          # Calibrated Cross-Encoder on Miniaturized Templates
-│       └── gate/
-│           └── variance_gate.py          # Subgraph Margin Calculation (Delta = S1 - S2)
-├── tests/                                # 26 unit & integration tests (100% passing)
-│   ├── test_knee_cutoff.py               # Dynamic knee cutoff tests
-│   ├── test_kmb_steiner.py               # KMB Steiner tree tests
-│   ├── test_column_pruning.py            # Key immunity & dynamic column pruning tests
-│   ├── test_subgraph_variance.py         # Subgraph margin & routing tests
-│   └── ...
+│   ├── confidence_pruner/                # COMPONENT 1: Confidence-Gated Schema Pruner
+│   │   ├── types.py                      # ColumnPruningResult, PruningResult, SubgraphCluster
+│   │   ├── pipeline.py                   # ConfidenceGatedPruner orchestrator
+│   │   ├── schema/                       # DatabaseSchema, TableMetadata, ColumnMetadata
+│   │   ├── search/                       # BM25, Dense Bi-Encoders, RRF with Dynamic Knee Cutoff
+│   │   ├── graph/                        # KMB 2-approximation Steiner Tree (w=1), FK Graph
+│   │   ├── pruning/                      # Step 2.5: Intra-table column pruner (PK/FK immunity)
+│   │   ├── reranker/                     # Cross-Encoder on Miniaturized Templates (<512 tokens)
+│   │   └── gate/                         # Subgraph Margin Calculation (Delta = S1 - S2)
+│   └── decosearch/                       # COMPONENT 2: DecoSearch Generation Layer
+│       ├── types.py                      # JudgerResult, ExecutionResult, DAGGraph, DecoSearchResult
+│       ├── client.py                     # Groq API wrapper (openai/gpt-oss-20b & qwen/qwen3.8-27b)
+│       ├── executor.py                   # Local SQLite execution harness (sqlite3)
+│       ├── judger.py                     # Stage 2: LLM Judger complexity router
+│       ├── branch_a.py                   # Stage 3: Fast single-pass direct SQL generation & triage
+│       ├── branch_b.py                   # Stage 4: DAG decomposition & CTE assembly
+│       ├── refiner.py                    # Stage 5: Topology & SQL Refiner (max 2 iterations cap)
+│       ├── pipeline.py                   # DecoSearchPipeline orchestrator
+│       └── prompts/                      # Zero-shot prompts (ddl, judger, generator, decomposer, refiner)
+├── tests/                                # 42 unit & integration tests (100% passing)
+│   ├── test_decosearch_executor.py       # SQLite execution & error handling tests
+│   ├── test_decosearch_serializer.py     # SQLite partial DDL serialization tests
+│   ├── test_decosearch_dag.py            # DAG topological sort & cycle detection tests
+│   ├── test_decosearch_pipeline_unit.py  # Branch routing, triage & refiner budget cap tests
+│   ├── test_decosearch_live_groq.py      # Live Groq API tests with local SQLite execution
+│   └── ...                               # Component 1 unit & integration tests
 └── examples/
     ├── enterprise_schema.json            # 14-table realistic enterprise ERP/CRM schema
-    └── demo_run.py                       # Interactive CLI demonstration
+    ├── enterprise.sqlite                 # Local benchmark SQLite database
+    ├── create_enterprise_sqlite.py       # Database generator script
+    └── demo_run.py                       # Interactive CLI demonstration (C1 + C2 end-to-end)
 ```
 
 ---
 
 ## 🚀 Quickstart & Demo
 
-### 1. Run the Test Suite
+### 1. Run the Complete Test Suite
 ```bash
-PYTHONPATH=src pytest -v
-# 26 passed in 0.27s
+PYTHONPATH=src pytest tests/ -v
+# 42 passed in 11.29s
 ```
 
 ### 2. Run the Interactive Demonstration
@@ -147,6 +186,6 @@ PYTHONPATH=src pytest -v
 PYTHONPATH=src python examples/demo_run.py
 ```
 Demonstrates:
-- **Scenario 1:** High Subgraph Margin ($\Delta = 0.740 \ge 0.18$) $\rightarrow$ Routed directly to **DecoSearch**.
-- **Scenario 2:** Low Subgraph Margin ($\Delta = 0.004 < 0.18$, ambiguity between `user_payments` and `user_subscriptions`) $\rightarrow$ Frozen & Routed to **Spider-Agent**.
+- **Scenario 1:** High Subgraph Margin ($\Delta = 0.642 \ge 0.18$) $\rightarrow$ Routed to **DecoSearch** $\rightarrow$ LLM Judger selects **Branch A** $\rightarrow$ Generates SQLite query $\rightarrow$ Verified on local SQLite in **0.47 ms**!
+- **Scenario 2:** Low Subgraph Margin ($\Delta = 0.003 < 0.18$, ambiguity between `customer_churn_logs` and `user_payments`) $\rightarrow$ Frozen & Routed to **Spider-Agent**.
 - **Scenario 3:** Failsafe FK Expansion via KMB Steiner Tree injecting `orders` and `order_items` between `users` and `products`.

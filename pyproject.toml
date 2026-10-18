@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "confidence-gated-pruner"
-version = "0.1.0"
-description = "Confidence-Gated Schema Pruner with Subgraph Variance Routing for Enterprise Text-to-SQL"
+version = "0.2.0"
+description = "Confidence-Gated Schema Pruner with Subgraph Variance Routing and DecoSearch for Enterprise Text-to-SQL"
 authors = [{ name = "TextToSQL Team" }]
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,6 +14,7 @@ dependencies = [
     "numpy>=1.24.0",
     "pydantic>=2.0.0",
     "rank-bm25>=0.2.2",
+    "groq>=0.11.0",
 ]
 
 [project.optional-dependencies]

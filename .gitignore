@@ -12,3 +12,8 @@ htmlcov/
 dist/
 build/
 .DS_Store
+
+# Benchmark datasets, large zips, and eval output
+*.zip
+dev_20240627/
+bird_eval_results.json

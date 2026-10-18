@@ -1,0 +1,428 @@
+Fallback. If temporary-table creation is disabled
+or the result is empty, values are truncated to a adjustable limit (200 rows by default) with a comment
+appended to the SQL noting the truncation.
+A.4
+
+Topology Refiner
+
+Algorithm 4 details T OPOLOGY R EFINER, invoked
+from the main pipeline (Algorithm 1) when execution fails at a DAG node and the refinement budget
+B has not been exhausted. The refiner serializes
+the current graph to JSON, constructs a prompt
+that includes the failing node’s sub-question and
+the execution error, and asks the LLM to produce
+a structurally revised DAG. The caller rejects the
+revision if it is isomorphic to the original (no structural change) or contains a cycle, and falls back to
+the original graph in either case.
+Algorithm 4 T OPOLOGY R EFINER: LLM-Driven
+DAG Revision
+Require: DAG G, failing node n∗ , failure reason ρ, question
+Q, evidence E
+Ensure: Revised DAG G′ (or G if revision is invalid)
+1: J ← Serialize(G) {Graph → JSON}
+2: prompt ← BuildPrompt(Q, E, J, n∗ , ρ)
+3: response ← LLM(prompt)
+4: J ′ ← ExtractJSON(response)
+5: if J ′ is valid JSON then
+6:
+G′ ← Deserialize(J ′ )
+7:
+if G′ is isomorphic to G then
+8:
+return G {No structural change; skip}
+9:
+end if
+10:
+if G′ contains a cycle then
+11:
+return G {Reject invalid DAG}
+12:
+end if
+13:
+return G′
+14: else
+15:
+return G {Parse failure; retain original}
+16: end if
+
+B
+
+Detailed Experiment Setup
+
+All experiments on both BIRD and Spider use
+the same configuration unless otherwise stated.
+DeepSeek-V3 (deepseek-chat) serves as the
+backbone for every LLM role in the pipeline, and
+a global random seed of 42 is fixed across all API
+calls to ensure reproducibility. The judger and
+the direct SQL generator both run at temperature
+T = 0 to produce deterministic outputs, while the
+decomposer runs at T = 0.1 to allow for slightly
+varied but still constrained decomposition strategies. The RAG-based decomposer retrieves k = 3
+similar examples from the training knowledge base
+using all-MiniLM-L6-v2 embeddings to construct
+few-shot decomposition prompts. If execution fails
+at any DAG node, the topology refiner is invoked
+
+for up to B = 3 revision attempts before falling
+back to the best available result. The schema selector runs a three-stage LLM pipeline (keyword
+extraction, table selection, column selection) to
+prune the full database schema before any downstream call; pruning is adaptive with no hard cap on
+the number of retained tables, and fuzzy matching
+is applied to guard against naming discrepancies in
+the LLM output.
+
+C
+
+Prompts
+
+We report the core prompt templates used by each
+pipeline component. Slots filled dynamically at
+runtime are shown in [SLOT].
+C.1
+
+Judger Prompt
+
+Judger Prompt
+System: You are an expert SQL architect
+and query planner. Your job is to analyze
+a natural language question and a database
+schema to decide if the question should be
+decomposed into multiple sub-questions or if
+it can be solved reliably with a single direct
+SQL query.
+STRATEGY: PREFER DIRECT SQL
+Empirical analysis shows that our Direct SQL
+path is highly accurate. Decomposition should
+be used ONLY as a "Heavy Lifting" tool for
+logic that cannot be reliably expressed in a
+single pass.
+1.
+When
+to
+choose
+Direct
+SQL
+(needs_decomposition: false):
+• Standard Relational Lookups: Even with 2–4
+joins, a single query is usually best.
+• Simple Filters & Mappings: Using values
+from the Hint to filter columns.
+• Standard Aggregations: SUM, AVG, COUNT,
+MAX/MIN per group.
+• Basic Subqueries: WHERE id IN (SELECT ...)
+or simple CTEs.
+2.
+When
+to
+choose
+Decomposition
+(needs_decomposition: true):
+• Conflicting Aggregation Grains: Asking for
+a detail and a scalar at once (e.g., “List
+all students AND the average score”).
+• Extreme Join Complexity: Joining ≥5 tables
+where the path is highly ambiguous.
+• Complex Multi-Phase Reasoning: When Step 2
+depends on a mathematical result from
+Step 1 that must be calculated first (e.g.,
+“Find the top earner, then find all their
+transactions”).
+• Evidence-Driven Fork: If the Hint specifies
+a formula or complex mapping that makes
+a single query extremely nested and
+error-prone.
+Input:
+Database Schema: {schema}
+Natural Language Question: {question}
+Task: Your task is to analyze the question
+
+and schema. Decide if the question NEEDS to
+be decomposed.
+Output: Respond with a JSON object. Only
+output the JSON object. Do not include any
+other text or markdown formatting.
+{"needs_decomposition":
+true/false,
+"reasoning": "A brief explanation of your
+decision based on the criteria (simplicity,
+JOINs, logical steps)."}
+Now, take a deep breath, and think step by
+step to make your decision.
+
+C.2
+
+Decomposer Prompt
+
+Decomposition Planner Prompt
+System: You are a specialized SQL Architect
+and Query Planner. Your task is to decompose
+a complex natural language question into a
+logically sound dependency graph (DAG) of
+simpler sub-questions.
+MISSION: Break the question into atomic,
+executable steps where each step produces a
+result required by the next.
+STRICT DECOMPOSITION RULES:
+• 1. MANDATORY IDENTIFIER PASSING: If Step A
+depends on Step B, Step B MUST return a
+specific identifier (like an ID, Code, or
+Name) that Step A can use for filtering.
+Example: “Find the IDs of...” followed by
+“Find the details for IDs in @[ID]”.
+• 2. PLACEHOLDER SYNTAX: Use @[node_id] to
+reference the result of a previous step.
+• 3. EVIDENCE IS THE MAP: BIRD Evidence often
+contains formulas or value mappings. If
+the evidence says “‘Active’ means status=1”,
+create a sub-question that handles that
+specific filter or calculation.
+• 4.
+NO FRAGMENTATION: Do not create a
+new node for every single clause. Only
+decompose if the result of one query is
+logically required to build the next (e.g.,
+Finding a Max/Min, or finding a set of IDs
+to filter a different table).
+• 5. ROOT NODE PRECISION: The root node (ID 0)
+must be the final transformation. It should
+return the exact column(s) requested in the
+original question using the results from
+its children.
+Use the provided successful examples below to
+understand the correct decomposition format
+and style.
+{examples_prompt_str}
+Input:
+Database Schema: {schema}
+Evidence (Hint): {evidence} (Optional)
+Question: {question}
+Output Format (JSON Only):
+• Output must be a single JSON object with
+nodes and edges.
+• Nodes: id (integer) and question (string).
+• Edges: [parent_id, child_id], where parent
+depends on child.
+• The graph must be a DAG, flowing from leaves
+to root.
+
+Output only the valid JSON representation of
+the graph.
+
+C.3
+
+SQL Generator Prompt
+
+SQL Generator Prompt - BIRD
+System: You are an expert SQL generator.
+Below, you are presented with a database
+schema and a question. Your task is to read the
+schema, understand the question, and generate
+a valid {self.db_type} query to answer the
+question.
+Input:
+Database Schema: {schema_str}
+Question: {sub_question}
+Hint (Evidence): {evidence}
+MANDATORY BIRD EXECUTION RULES:
+• 1. The Hint is GROUND TRUTH: The Hint
+(Evidence) is a strict requirement. If the
+hint provides a mapping (e.g., “’A”’ for
+“’Active”’) or a specific filter value, you
+MUST use it exactly as specified. Do not
+deviate from the hint.
+• 2.
+Case-Insensitivity:
+SQLite is
+case-sensitive for string comparisons. Use
+LOWER() on columns and filter values (e.g.,
+LOWER(city) = LOWER(’London’)) or LIKE for
+all string filters unless the hint specifies
+otherwise.
+• 3. Joins: Use explicit JOIN ... ON syntax.
+• 4. Name vs ID: Always prefer using the name
+column over the id column unless the hint
+specifies otherwise.
+• 5. Null Handling: Be mindful of NULL values
+in your logic, especially in aggregations
+and comparisons.
+• 6. Final Check: Ensure your query returns
+all requested information and nothing
+extra.
+Output: Please respond with a JSON object
+structured as follows:
+{"SQL": "Your SQL query in a single string."}
+Take a deep breath and think step by step to
+find the correct SQL query.
+SQL Generator Prompt - Spider
+System: You are a data science expert. Below,
+you are presented with a database schema and
+a question. Your task is to read the schema,
+understand the question, and generate a valid
+{self.db_type} query to answer the question.
+Before generating the final SQL query think
+step by step on how to write the query.
+Input:
+Database Schema: {schema_str}
+Question: {sub_question}
+Hint: {evidence}
+This schema offers an in-depth description of
+the database’s architecture, detailing tables,
+columns, primary keys, foreign keys, and any
+pertinent information regarding relationships
+or constraints.
+Special attention should
+be given to the examples listed beside each
+
+• 1. Localize Changes: Make the minimum
+necessary changes to fix the issue. Focus
+on the area around the failed node.
+• 2. Allowed Operations:
+– Rephrase a node: Modify the ’question’
+of a node to be clearer or more specific.
+– Decompose a node: Replace a single
+failed node with two or more simpler
+nodes. Ensure you correctly wire the new
+dependencies.
+– Add a node: Add a new intermediate step
+if a prerequisite was missing.
+– Rewire edges: Change the dependencies
+(edges) if the data flow was incorrect.
+• 3.
+Preserve Completed Nodes:
+Do
+NOT modify nodes that have already
+executed successfully (i.e., nodes that are
+dependencies of the failed node).
+• 4. Maintain Graph Integrity: The output
+must be a valid Directed Acyclic Graph
+(DAG). Do not introduce cycles.
+• 5. Output Format: Your output MUST be only
+the complete, revised graph in the same
+JSON format as the input. Do not include
+any other text, explanations, or markdown
+formatting.
+
+column, as they directly hint at which columns
+are relevant to our query.
+Database instructions:
+• Make sure you only output the information
+that is asked in the question. If the
+question asks for a specific column, make
+sure to only include that column in the
+SELECT clause, nothing more.
+• Predicted query should return all of the
+information asked in the question without
+any missing or extra information.
+Priority should be given to columns that have
+been explicitly matched with examples relevant
+to the question’s context.
+Output: Please respond with a JSON object
+structured as follows:
+{
+"chain_of_thought_reasoning": "Your thought
+process...",
+"SQL": "Your SQL query in a single string."
+}
+Take a deep breath and think step by step to
+find the correct {self.db_type} SQL query.
+
+C.4
+
+SQL Refiner Prompt
+
+SQL Refiner Prompt
+System: You are an expert SQL debugger. Fix
+a failing SQL query using the full history of
+prior attempts and their execution errors.
+Input:
+Question: [QUESTION]
+Database Schema: [SCHEMA]
+Evidence: [EVIDENCE]
+Attempt history ([N] failed
+[HISTORY]
+
+Output: Revised Graph (JSON only):
+{
+"nodes": [...],
+"edges": [...]
+}
+
+D
+
+attempts):
+
+Task: Review all prior failures and produce
+a corrected SQL query that addresses every
+identified issue. Do not include a trailing
+semicolon.
+
+Case Studies
+
+We present two worked examples from the BIRD
+development set illustrating how DecoSearch decomposes complex questions into a dependency
+DAG and solves each sub-question in topological
+order. Both examples were solved correctly by DecoSearch while generating a direct SQL attempt
+failed to produce the right answer.
+
+Output: Corrected SQL query.
+
+D.1
+C.5
+
+Topology Refiner Prompt
+
+Example 1: Sequential Dependency
+Chain
+
+Topology Refiner Prompt
+
+Question & Context — formula_1 database
+
+System: You are an expert workflow planner.
+Your task is to revise a task decomposition
+graph that has failed during execution.
+
+NLQ: How many accidents did the driver who
+had the highest number of accidents in the
+Canadian Grand Prix have?
+
+Input:
+Original User Question: {question}
+Current
+Decomposition
+Graph
+(JSON):
+{graph_json_str}
+Execution Failure:
+• The plan failed at Node {failed_node_id}.
+• Sub-question
+for
+this
+node:
+"{sub-question}"
+• Reason for failure: "{failure_reason}"
+
+Evidence: accidents ≡ rows where statusId = 3;
+Canadian Grand Prix ≡ races.name = ‘Canadian
+Grand Prix’
+
+Your Task: Analyze the failure and the overall
+graph, then propose a corrected version of the
+graph in JSON format.
+Revision Rules:
+
+Judger decision: Decompose. The question
+requires a two-phase aggregation:
+first
+materialise the set of Canadian GP race
+IDs, then identify the most-accident driver
+in those races, and finally count their
+accidents.
+Expressing this as a single
+MAX(COUNT(. . . )) subquery is error-prone in
+one-shot generation.
+
+DAG (3 nodes; execution order 1 → 2 → 0):
+
+

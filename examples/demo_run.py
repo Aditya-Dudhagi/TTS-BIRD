@@ -50,6 +50,10 @@ def run_demo():
             "Scenario 3: Graph Topology Failsafe (KMB Steiner Tree Bridge Injection)",
             "List customer email addresses and the merchandise products they purchased",
         ),
+        (
+            "Scenario 4: High Confidence Complex Query (DecoSearch Branch B - DAG Decomposition)",
+            "Find the name of each plan, the total revenue invoiced for it, and list all active subscriber user names",
+        ),
     ]
 
     for scenario_name, query in test_queries:
@@ -110,9 +114,37 @@ def run_demo():
             print(f"\n  >>> ROUTING DECISION: \033[93m[{result.routing_decision.value}]\033[0m")
             
         print(f"  Reason: {result.routing_reason}")
-        print(f"\n  Total Latency: {result.execution_metadata['total_pipeline_ms']} ms")
+        print(f"\n  Component 1 Latency: {result.execution_metadata['total_pipeline_ms']} ms")
+
+        # Component 2: DecoSearch Execution (if routed to DecoSearch)
+        if result.routing_decision == RoutingDecision.DECO_SEARCH:
+            sqlite_db = Path(__file__).parent / "enterprise.sqlite"
+            if sqlite_db.exists():
+                print("\n  [Component 2: DecoSearch Execution Layer]")
+                from decosearch.pipeline import DecoSearchPipeline
+                deco_pipe = DecoSearchPipeline(db_path=str(sqlite_db))
+                deco_res = deco_pipe.run(
+                    question=query,
+                    schema=schema,
+                    pruning_result=result,
+                )
+                print(f"  Branch Selected: {deco_res.branch_used.value}")
+                print(f"  LLM Judger Decision: needs_decomposition={deco_res.judger_result.needs_decomposition}")
+                print(f"  Generated SQL:\n    \033[96m{deco_res.generated_sql}\033[0m")
+                if deco_res.execution_result and deco_res.execution_result.success:
+                    print(f"  Local SQLite Verification: \033[92mPASSED\033[0m in {deco_res.execution_result.execution_time_ms} ms")
+                    print(f"  Active Result Set: {deco_res.execution_result.row_count} rows returned")
+                    for row in deco_res.execution_result.rows[:3]:
+                        print(f"    -> {row}")
+                else:
+                    err = deco_res.execution_result.error_message if deco_res.execution_result else "Execution error"
+                    print(f"  Local SQLite Verification: \033[91mFAILED\033[0m ({err})")
+                    if deco_res.escalate_to_spider_agent:
+                        print(f"  Escalating to Spider-Agent. Locked tables: {deco_res.locked_subgraph_tables}")
+
         print("-" * 85)
 
 
 if __name__ == "__main__":
     run_demo()
+
