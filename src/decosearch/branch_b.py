@@ -5,7 +5,12 @@ import logging
 from typing import Any, Dict, List, Optional
 import networkx as nx
 
-from decosearch.client import GroqClientWrapper, MODEL_REASONING, extract_json_from_response
+from decosearch.client import (
+    GroqClientWrapper,
+    MODEL_REASONING,
+    extract_json_from_response,
+    extract_sql_from_response,
+)
 from decosearch.executor import sanitize_sql
 from decosearch.prompts.decomposer_prompt import build_decomposer_prompt
 from decosearch.types import DAGGraph, DAGNode
@@ -111,19 +116,22 @@ Database Schema:
 {schema_ddl}
 
 User Question: {question}
-Hint (Evidence): {evidence_text}
+
+CRITICAL DOMAIN EVIDENCE & BUSINESS LOGIC (ABSOLUTE GROUND TRUTH):
+{evidence_text}
 
 {dag_plan_str}
 
 STRICT SQLITE CTE INSTRUCTIONS:
 1. Materialize intermediate nodes as CTEs (e.g. `WITH cte_1 AS (SELECT ...), cte_2 AS (SELECT ...)`).
 2. Root Node (id=0) must perform the final SELECT from the CTEs and/or base tables.
-3. Case-Insensitivity: Use LOWER() on string comparisons (or LIKE) as required by SQLite.
-4. Explicit JOIN ... ON syntax.
-5. Column Precision: Output only the exact column(s) requested by the user question.
-6. Return a clean, runnable SQLite query in JSON format.
-7. Keep chain_of_thought_reasoning brief (under 1-2 sentences) and provide the complete SQL.
-8. The Hint is GROUND TRUTH: If the hint indicates that a value belongs to a specific column (e.g., 'Spain is a name of country' means country = 'Spain'), map the filter to that exact column name. Do not deviate.
+3. Case-Insensitive & Fuzzy Matching (Prevent Empty Sets): SQLite string comparisons are case-sensitive and benchmark tables contain dirty formatting. ALWAYS use LOWER() or LIKE with wildcards (e.g. `LOWER(col) = LOWER('val')` or `LOWER(col) LIKE LOWER('%val%')` / `col LIKE '%val%'`) for all string filters.
+4. Explicit JOIN ... ON syntax matching foreign keys.
+5. Deduplication: Use `DISTINCT` when selecting entity attributes, names, URLs, or years joined across tables to prevent duplicate rows.
+6. Column Precision: Output only the exact column(s) requested by the user question.
+7. Return a clean, runnable SQLite query in JSON format.
+8. Keep chain_of_thought_reasoning brief (under 1-2 sentences) and provide the complete SQL.
+9. Domain Evidence is ABSOLUTE GROUND TRUTH: If the hint states that X is a name of Y (e.g. 'Shanghai is a name of location'), match and filter on that exact column (e.g. `location`, NOT `country`). If the hint defines formulas or value mappings, use that exact logic. Do not deviate.
 
 Output JSON:
 {{
@@ -138,11 +146,7 @@ Output JSON:
             response_format_json=True,
         )
 
-        data = extract_json_from_response(raw_response)
-        sql = data.get("SQL", "")
-        if not sql and "select" in raw_response.lower():
-            sql = sanitize_sql(raw_response)
-
+        sql = extract_sql_from_response(raw_response)
         clean_sql = sanitize_sql(sql)
         dag.compiled_sql = clean_sql
         return clean_sql

@@ -1,5 +1,6 @@
 """Intra-Table Column Pruning (Step 2.5) with Structural Key Immunity."""
 
+import re
 from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
@@ -59,12 +60,23 @@ class ColumnPruner:
 
             # Query token check for exact phrase/identifier match boost
             q_lower = query.lower()
+            q_tokens = set(re.findall(r"[a-zA-Z0-9]+", q_lower))
 
             for col, score in zip(non_key_columns, sim_scores):
                 s = float(score)
                 # Boost if column name appears directly in query
                 if col.name.lower() in q_lower:
                     s = max(s, 0.85)
+                else:
+                    # Token-level overlap boost (handles plurals/singulars, e.g. 'renewal_date' vs 'renewal dates')
+                    col_tokens = set(re.findall(r"[a-zA-Z0-9]+", col.name.lower()))
+                    if any(
+                        t in q_tokens or (t + "s") in q_tokens or (t.rstrip("s") in q_tokens)
+                        for t in col_tokens
+                        if len(t) > 2
+                    ):
+                        s = max(s, 0.75)
+
                 similarities[col.name] = round(s, 4)
 
                 # Dynamic Threshold check (No static c)

@@ -26,9 +26,15 @@ class SQLiteDDLSerializer:
         else:
             table_names = pruning_result.selected_tables
 
-        lines = [
-            "/* Database Schema (SQLite dialect, pruned to candidate subgraph): */"
-        ]
+        lines = []
+        if evidence:
+            lines.append(
+                f"/* =========================================================================\n"
+                f"   CRITICAL DOMAIN EVIDENCE & BUSINESS LOGIC (GROUND TRUTH):\n"
+                f"   {evidence}\n"
+                f"   ========================================================================= */"
+            )
+        lines.append("/* Database Schema (SQLite dialect, pruned to candidate subgraph): */")
 
         # For each surviving table, filter to surviving columns
         for t_name in table_names:

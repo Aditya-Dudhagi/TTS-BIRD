@@ -60,12 +60,14 @@ class BIRDEvaluator:
         tables_json_path: Path,
         databases_dir: Path,
         pace_delay_seconds: float = 2.5,
+        max_refinements: int = 3,
         groq_api_key: Optional[str] = None,
     ):
         self.dev_json_path = dev_json_path
         self.tables_json_path = tables_json_path
         self.databases_dir = databases_dir
         self.pace_delay_seconds = pace_delay_seconds
+        self.max_refinements = max_refinements
         
         self.groq_client = GroqClientWrapper(api_key=groq_api_key, offline_mode=False)
         self.sqlite_executor = SQLiteExecutor()
@@ -147,7 +149,7 @@ class BIRDEvaluator:
 
             # 2. Component 1: Confidence-Gated Pruner
             pruner = ConfidenceGatedPruner(schema=schema, dense_backend="fast", cross_encoder_backend="fast")
-            pruning_res = pruner.prune(question)
+            pruning_res = pruner.prune(question, evidence=evidence)
             pruning_times.append(pruning_res.execution_metadata.get("total_pipeline_ms", 0.0))
 
             margin = pruning_res.margin
@@ -179,6 +181,7 @@ class BIRDEvaluator:
                     db_path=str(db_sqlite_path),
                     client=self.groq_client,
                     executor=self.sqlite_executor,
+                    max_refinement_budget=self.max_refinements,
                 )
 
                 deco_res = deco_pipe.run(
@@ -278,6 +281,7 @@ if __name__ == "__main__":
     parser.add_argument("--start_idx", type=int, default=0, help="Starting index in question slice (default: 0)")
     parser.add_argument("--difficulty", type=str, default=None, help="Filter by difficulty (simple, moderate, challenging)")
     parser.add_argument("--pace", type=float, default=2.5, help="Seconds to sleep between queries for Groq rate limits")
+    parser.add_argument("--max_refinements", type=int, default=3, help="Max refinement attempts before escalation (default: 3)")
     parser.add_argument("--output", type=str, default="bird_eval_results.json", help="Path to save evaluation results")
 
     args = parser.parse_args()
@@ -292,6 +296,7 @@ if __name__ == "__main__":
         tables_json_path=tables_json,
         databases_dir=db_dir,
         pace_delay_seconds=args.pace,
+        max_refinements=args.max_refinements,
     )
 
     out_data = evaluator.run_eval(

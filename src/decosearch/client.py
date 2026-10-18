@@ -38,6 +38,34 @@ def extract_json_from_response(text: str) -> Dict[str, Any]:
     return {}
 
 
+def extract_sql_from_response(text: str) -> str:
+    """Robustly extracts SQL query string from JSON, markdown, or raw LLM output."""
+    data = extract_json_from_response(text)
+    if isinstance(data, dict):
+        for key in ["SQL", "sql", "query", "Sql", "sub_sql", "final_sql"]:
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+
+    # Fallback to extracting from markdown code block
+    match_sql = re.search(r"```(?:sql)?\s*([Ss][Ee][Ll][Ee][Cc][Tt][\s\S]+?|[Ww][Ii][Tt][Hh][\s\S]+?)\s*```", text)
+    if match_sql:
+        return match_sql.group(1).strip()
+
+    # Direct match: Must be a syntactically plausible SELECT ... FROM or WITH ... AS statement
+    sql_pattern = re.compile(
+        r'(?:^|[^\w])((?:WITH\s+[a-zA-Z0-9_]+\s+AS\s*\([\s\S]+?\)\s*SELECT\b[\s\S]+?\bFROM\b[\s\S]+?|SELECT\b[\s\S]+?\bFROM\b[\s\S]+?))(?:;|\Z)',
+        re.IGNORECASE
+    )
+    match_direct = sql_pattern.search(text)
+    if match_direct:
+        raw_sql = match_direct.group(1).strip()
+        raw_sql = re.sub(r"```.*$", "", raw_sql, flags=re.DOTALL).strip()
+        return raw_sql
+
+    return ""
+
+
 class GroqClientWrapper:
     """Wrapper around Groq API for deterministic greedy decoding (T=0)."""
 

@@ -236,7 +236,7 @@ def test_pipeline_refiner_budget_cap_escalates_to_spider_agent(test_db_and_schem
         branch_b_sql="SELECT non_existent_column FROM races;",
     )
 
-    pipeline = DecoSearchPipeline(db_path=db_path, client=mock_client)
+    pipeline = DecoSearchPipeline(db_path=db_path, client=mock_client, max_refinement_budget=3)
     pruning_res = PruningResult(
         query="Complex invalid request",
         selected_tables=["drivers", "races"],
@@ -249,11 +249,11 @@ def test_pipeline_refiner_budget_cap_escalates_to_spider_agent(test_db_and_schem
     res = pipeline.run("Complex invalid request", schema, pruning_res)
 
     assert res.branch_used == BranchUsed.BRANCH_B_DAG
-    # Strict cap of 2 refinement iterations
-    assert res.refinement_iterations == 2
-    assert len(res.refinement_history) == 2
+    # Strict cap of 3 refinement iterations
+    assert res.refinement_iterations == 3
+    assert len(res.refinement_history) == 3
     assert res.execution_result.success is False
     assert res.escalate_to_spider_agent is True
-    assert "Execution failed after maximum 2 refinement attempts" in res.escalation_reason
+    assert "Execution failed after maximum 3 refinement attempts" in res.escalation_reason
     # Locked subgraph must be preserved without re-retrieval
     assert res.locked_subgraph_tables == ["drivers", "races"]

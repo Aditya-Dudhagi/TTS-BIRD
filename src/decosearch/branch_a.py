@@ -2,7 +2,12 @@
 
 import logging
 from typing import Optional, Tuple
-from decosearch.client import GroqClientWrapper, MODEL_FAST, extract_json_from_response
+from decosearch.client import (
+    GroqClientWrapper,
+    MODEL_FAST,
+    extract_json_from_response,
+    extract_sql_from_response,
+)
 from decosearch.executor import SQLiteExecutor, sanitize_sql
 from decosearch.prompts.generator_prompt import build_generator_prompt
 from decosearch.types import ExecutionResult
@@ -49,12 +54,8 @@ class BranchAGenerator:
         )
 
         data = extract_json_from_response(raw_response)
-        sql = data.get("SQL", "")
+        sql = extract_sql_from_response(raw_response)
         reasoning = data.get("chain_of_thought_reasoning", "")
-
-        # Fallback if model returned SQL without json keys
-        if not sql and "select" in raw_response.lower():
-            sql = sanitize_sql(raw_response)
 
         return sanitize_sql(sql), reasoning
 
@@ -82,4 +83,16 @@ class BranchAGenerator:
             )
 
         exec_res = self.executor.execute(query=sql, db_path=db_path)
+        
+        # Data-level check: Empty set (0 rows) indicates logical/filter mismatch
+        if exec_res.success and exec_res.row_count == 0:
+            return sql, ExecutionResult(
+                success=False,
+                rows=[],
+                column_names=exec_res.column_names,
+                row_count=0,
+                error_message="Empty set returned (0 rows). The query ran cleanly but returned no active records. Escalating to Branch B for decomposition and fuzzy matching.",
+                execution_time_ms=exec_res.execution_time_ms,
+            )
+
         return sql, exec_res

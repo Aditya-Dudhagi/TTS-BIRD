@@ -39,11 +39,14 @@ Evidence: {evidence_text}
 Failure Traceback & History:
 {history_str}
 
-Task: Review the execution error and schema carefully. Fix SQLite-specific issues such as ambiguous column names, missing table JOINs, incorrect column names, or incorrect grouping. Produce a corrected SQLite query. Do not include a trailing semicolon.
+Task: Review the execution error, schema, and Domain Evidence carefully:
+1. If the failure is an EMPTY RESULT SET (0 rows returned): The WHERE filter conditions or table JOINs are too restrictive, or string comparisons failed due to dirty formatting. Relax the string filters using `LOWER(col) LIKE LOWER('%val%')` or `col LIKE '%val%'`, check column values, remove redundant filters, and ensure proper foreign key joins.
+2. If syntax or engine error: Fix ambiguous column names, missing table JOINs, incorrect column names, or incorrect grouping.
+3. Domain Evidence is absolute ground truth: Maintain required formulas and mappings. Produce a corrected SQLite query. Do not include a trailing semicolon.
 
 Output (JSON only):
 {{
-  "chain_of_thought_reasoning": "Identify the exact root cause of the error and how the fix resolves it.",
+  "chain_of_thought_reasoning": "Identify the exact root cause of the error or empty set, and how the fix resolves it.",
   "SQL": "Your corrected single SQLite query string."
 }}"""
     return prompt

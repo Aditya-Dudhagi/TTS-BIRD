@@ -39,6 +39,7 @@ class DecoSearchPipeline:
         db_path: str,
         client: Optional[GroqClientWrapper] = None,
         executor: Optional[SQLiteExecutor] = None,
+        max_refinement_budget: int = 3,
     ):
         self.db_path = db_path
         self.client = client or GroqClientWrapper()
@@ -46,7 +47,11 @@ class DecoSearchPipeline:
         self.judger = LLMJudger(client=self.client)
         self.branch_a = BranchAGenerator(client=self.client, executor=self.executor)
         self.branch_b = DAGDecomposer(client=self.client)
-        self.refiner = TopologyRefiner(client=self.client, executor=self.executor)
+        self.refiner = TopologyRefiner(
+            client=self.client,
+            executor=self.executor,
+            max_budget=max_refinement_budget,
+        )
 
     def run(
         self,

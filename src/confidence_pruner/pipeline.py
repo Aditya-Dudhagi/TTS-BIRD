@@ -93,17 +93,20 @@ class ConfidenceGatedPruner:
             min_confidence_floor=min_confidence_floor,
         )
 
-    def prune(self, query: str) -> PruningResult:
+    def prune(self, query: str, evidence: Optional[str] = None) -> PruningResult:
         """Executes the full confidence-gated pruning pipeline for a user query."""
         start_time = time.time()
         metadata: Dict[str, Any] = {}
+
+        # Concatenate domain evidence to form search query for retrieval and column pruning
+        search_query = f"{query} {evidence}".strip() if evidence else query
 
         # -------------------------------------------------------------
         # Step 1: Parallel Hybrid Search with Dynamic Knee-Finding
         # -------------------------------------------------------------
         t0 = time.time()
-        sparse_res = self.bm25_retriever.retrieve(query, top_k=self.max_candidates)
-        dense_res = self.dense_retriever.retrieve(query, top_k=self.max_candidates)
+        sparse_res = self.bm25_retriever.retrieve(search_query, top_k=self.max_candidates)
+        dense_res = self.dense_retriever.retrieve(search_query, top_k=self.max_candidates)
         
         # Fuse using dynamic knee-finding cutoff (calculating first derivative of score curve)
         if self.use_dynamic_knee and self.top_k_candidates is None:
@@ -145,7 +148,7 @@ class ConfidenceGatedPruner:
         # -------------------------------------------------------------
         t2_5 = time.time()
         col_pruning_map: Dict[str, ColumnPruningResult] = self.column_pruner.prune_all(
-            query, expanded_table_names
+            search_query, expanded_table_names
         )
         miniaturized_reps: Dict[str, str] = {
             name: res.miniaturized_text for name, res in col_pruning_map.items()
@@ -160,7 +163,7 @@ class ConfidenceGatedPruner:
         # -------------------------------------------------------------
         t3 = time.time()
         raw_rerank_scores = self.cross_encoder.rerank_tables(
-            query, expanded_table_names, self.schema, miniaturized_reps=miniaturized_reps
+            search_query, expanded_table_names, self.schema, miniaturized_reps=miniaturized_reps
         )
 
         final_scores: Dict[str, float] = {}

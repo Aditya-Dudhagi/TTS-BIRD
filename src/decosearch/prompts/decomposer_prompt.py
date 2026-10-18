@@ -9,7 +9,7 @@ def build_decomposer_prompt(
     evidence: Optional[str] = None,
 ) -> str:
     """Builds the C.2 DAG Decomposition Planner prompt following paper specification."""
-    evidence_block = f"\nEvidence (Hint): {evidence}" if evidence else ""
+    evidence_block = f"\n\nCRITICAL DOMAIN EVIDENCE & BUSINESS LOGIC (GROUND TRUTH):\n{evidence}" if evidence else ""
 
     prompt = f"""You are a specialized SQL Architect and Query Planner. Your task is to decompose a complex natural language question into a logically sound dependency graph (DAG) of simpler sub-questions.
 
@@ -18,7 +18,7 @@ MISSION: Break the question into atomic, executable steps where each step produc
 STRICT DECOMPOSITION RULES:
 • 1. MANDATORY IDENTIFIER PASSING: If Step A depends on Step B, Step B MUST return a specific identifier (like an ID, Code, or Name) that Step A can use for filtering. Example: "Find the IDs of..." followed by "Find the details for IDs in @[ID]".
 • 2. PLACEHOLDER SYNTAX: Use @[node_id] to reference the result of a previous step.
-• 3. EVIDENCE IS THE MAP: Evidence often contains formulas or value mappings. If the evidence says "'Active' means status=1", create a sub-question that handles that specific filter or calculation.
+• 3. EVIDENCE IS THE MAP (GROUND TRUTH): BIRD Evidence contains formulas, domain rules, and value mappings. If the evidence says "'Active' means status=1" or specifies a mathematical ratio, create an intermediate step that calculates that specific metric or filter.
 • 4. NO FRAGMENTATION: Do not create a new node for every single clause. Only decompose if the result of one query is logically required to build the next (e.g., finding an intermediate aggregated metric/ID to filter or join).
 • 5. ROOT NODE PRECISION: The root node (ID 0) must be the final transformation. It should return the exact column(s) requested in the original question using the results from its children.
 • 6. EDGES CONVENTION: Edges are formatted as [parent_id, child_id], where parent_id depends on child_id. Flow proceeds from leaf nodes to root node 0.
