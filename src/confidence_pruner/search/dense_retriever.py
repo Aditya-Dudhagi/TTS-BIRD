@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 import math
 import os
 from typing import Dict, List, Optional, Tuple
+import zlib
 import numpy as np
 
 from confidence_pruner.schema.models import DatabaseSchema, TableMetadata
@@ -102,15 +103,15 @@ class FastSemanticDenseRetriever(BaseDenseRetriever):
                     expanded_words.append(key)
         
         for word in expanded_words:
-            # Word hash bucket
-            h = hash(word) % self.dim
+            # Word hash bucket (deterministic cross-platform CRC32)
+            h = zlib.crc32(word.encode("utf-8")) % self.dim
             vec[h] += 1.0
             
             # Character trigrams for morphological robustness
             if len(word) >= 3:
                 for j in range(len(word) - 2):
                     tri = word[j : j + 3]
-                    h_tri = hash(tri) % self.dim
+                    h_tri = zlib.crc32(tri.encode("utf-8")) % self.dim
                     vec[h_tri] += 0.3
                     
         # L2 normalization
