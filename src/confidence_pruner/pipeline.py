@@ -1,10 +1,11 @@
 """Confidence-Gated Schema Pruner Orchestrator.
 
-Implements the 4-step pipeline:
-1. Parallel Hybrid Search (BM25 Sparse + Dense Bi-Encoder + RRF)
-2. Foreign Key Expansion (Bridge Table Injection)
-3. Cross-Encoder Re-ranking (Token-aware calibrated scoring)
-4. Subgraph Variance Calculation (Confidence-Gated Routing Gate)
+Implements the thesis-grade 4-step pipeline with micro-retrieval upgrades:
+1. Macro-Retrieval: Parallel Hybrid Search (BM25 + Dense + RRF + Dynamic Knee-Finding Cutoff)
+2. Graph Topology: Foreign Key Expansion (KMB 2-Approximation Steiner Tree with uniform w=1)
+2.5 Micro-Retrieval: Intra-Table Column Pruning with Structural Key Immunity (PK/FK) & Dynamic Threshold (>0.30)
+3. Precision Scoring: Cross-Encoder Re-ranking on Miniaturized Serialization Templates (under 512 tokens)
+4. Decision Math: Subgraph Margin Calculation (Delta = S1 - S2) & Confidence-Gated Routing Gate
 """
 
 import time
@@ -13,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from confidence_pruner.gate.variance_gate import SubgraphVarianceGate
 from confidence_pruner.graph.fk_graph import SchemaFKGraph
 from confidence_pruner.graph.subgraphs import SubgraphClusterExtractor
+from confidence_pruner.pruning.column_pruner import ColumnPruner
 from confidence_pruner.reranker.cross_encoder import (
     BaseCrossEncoderReranker,
     create_cross_encoder_reranker,
@@ -25,6 +27,7 @@ from confidence_pruner.search.dense_retriever import (
 )
 from confidence_pruner.search.hybrid_fusion import ReciprocalRankFusion
 from confidence_pruner.types import (
+    ColumnPruningResult,
     PruningResult,
     RoutingDecision,
     TableScore,
@@ -37,8 +40,12 @@ class ConfidenceGatedPruner:
     def __init__(
         self,
         schema: DatabaseSchema,
-        top_k_candidates: int = 8,
+        top_k_candidates: Optional[int] = None,
+        use_dynamic_knee: bool = True,
+        min_candidates: int = 3,
+        max_candidates: int = 50,
         max_bridge_hops: int = 2,
+        column_similarity_threshold: float = 0.30,
         rrf_k: int = 60,
         variance_threshold: float = 0.18,
         min_confidence_floor: float = 0.35,
@@ -50,26 +57,37 @@ class ConfidenceGatedPruner:
     ):
         self.schema = schema
         self.top_k_candidates = top_k_candidates
+        self.use_dynamic_knee = use_dynamic_knee
+        self.min_candidates = min_candidates
+        self.max_candidates = max_candidates
         self.max_bridge_hops = max_bridge_hops
         self.bridge_score_retention = bridge_score_retention
+        self.column_similarity_threshold = column_similarity_threshold
 
-        # 1. Hybrid Search components
+        # 1. Macro-Retrieval components
         self.bm25_retriever = BM25SchemaRetriever(schema)
         self.dense_retriever: BaseDenseRetriever = create_dense_retriever(
             schema, backend=dense_backend, model_name=dense_model_name
         )
         self.rrf = ReciprocalRankFusion(k=rrf_k)
 
-        # 2. Graph & FK components
+        # 2. Graph & FK components (KMB Steiner Tree w=1)
         self.fk_graph = SchemaFKGraph(schema)
         self.cluster_extractor = SubgraphClusterExtractor(schema)
+
+        # 2.5 Micro-Retrieval (Column Pruner)
+        self.column_pruner = ColumnPruner(
+            schema=schema,
+            similarity_threshold=column_similarity_threshold,
+            dense_retriever=self.dense_retriever,
+        )
 
         # 3. Cross-Encoder component
         self.cross_encoder: BaseCrossEncoderReranker = create_cross_encoder_reranker(
             backend=cross_encoder_backend, model_name=cross_encoder_model_name
         )
 
-        # 4. Variance Gate component
+        # 4. Variance Gate component (Exact Subgraph Margin Delta = S1 - S2)
         self.variance_gate = SubgraphVarianceGate(
             variance_threshold=variance_threshold,
             min_confidence_floor=min_confidence_floor,
@@ -81,18 +99,37 @@ class ConfidenceGatedPruner:
         metadata: Dict[str, Any] = {}
 
         # -------------------------------------------------------------
-        # Step 1: Parallel Hybrid Search (The Wide Net)
+        # Step 1: Parallel Hybrid Search with Dynamic Knee-Finding
         # -------------------------------------------------------------
         t0 = time.time()
-        sparse_res = self.bm25_retriever.retrieve(query, top_k=self.top_k_candidates * 2)
-        dense_res = self.dense_retriever.retrieve(query, top_k=self.top_k_candidates * 2)
-        fused = self.rrf.fuse(sparse_res, dense_res, top_k=self.top_k_candidates)
+        sparse_res = self.bm25_retriever.retrieve(query, top_k=self.max_candidates)
+        dense_res = self.dense_retriever.retrieve(query, top_k=self.max_candidates)
+        
+        # Fuse using dynamic knee-finding cutoff (calculating first derivative of score curve)
+        if self.use_dynamic_knee and self.top_k_candidates is None:
+            fused = self.rrf.fuse(
+                sparse_res,
+                dense_res,
+                dynamic_knee=True,
+                min_k=self.min_candidates,
+                max_k=self.max_candidates,
+            )
+            cutoff_k, knee_meta = self.rrf.find_knee_cutoff(
+                fused, min_k=self.min_candidates, max_k=self.max_candidates
+            )
+            metadata["step1_knee_cutoff_metadata"] = knee_meta
+        else:
+            fused = self.rrf.fuse(
+                sparse_res, dense_res, top_k=self.top_k_candidates or self.min_candidates
+            )
+            metadata["step1_knee_cutoff_metadata"] = {"method": "static_k", "top_k": len(fused)}
+
         fused_table_names = [c.table_name for c in fused]
         metadata["step1_hybrid_search_ms"] = round((time.time() - t0) * 1000, 2)
         metadata["step1_fused_candidates"] = fused_table_names
 
         # -------------------------------------------------------------
-        # Step 2: Foreign Key (FK) Expansion (The Failsafe)
+        # Step 2: Foreign Key Expansion via KMB Steiner Tree (w=1)
         # -------------------------------------------------------------
         t1 = time.time()
         expansion = self.fk_graph.expand_candidates(
@@ -104,17 +141,28 @@ class ConfidenceGatedPruner:
         metadata["step2_bridge_reasons"] = expansion.bridge_reasons
 
         # -------------------------------------------------------------
-        # Step 3: Cross-Encoder Re-ranking (The Precision Scorer)
+        # Step 2.5: Micro-Retrieval (Intra-Table Column Pruning)
         # -------------------------------------------------------------
-        t2 = time.time()
+        t2_5 = time.time()
+        col_pruning_map: Dict[str, ColumnPruningResult] = self.column_pruner.prune_all(
+            query, expanded_table_names
+        )
+        miniaturized_reps: Dict[str, str] = {
+            name: res.miniaturized_text for name, res in col_pruning_map.items()
+        }
+        metadata["step2_5_column_pruning_ms"] = round((time.time() - t2_5) * 1000, 2)
+        metadata["step2_5_columns_pruned_counts"] = {
+            name: len(res.pruned_columns) for name, res in col_pruning_map.items()
+        }
+
+        # -------------------------------------------------------------
+        # Step 3: Cross-Encoder Re-ranking on Miniaturized Templates
+        # -------------------------------------------------------------
+        t3 = time.time()
         raw_rerank_scores = self.cross_encoder.rerank_tables(
-            query, expanded_table_names, self.schema
+            query, expanded_table_names, self.schema, miniaturized_reps=miniaturized_reps
         )
 
-        # Calibrate scores for injected bridge tables:
-        # A bridge table might not match the query keywords directly, but is structurally
-        # mandatory to connect Table A and Table C. We ensure bridge tables retain sufficient
-        # score based on their connected neighbors so the join path is not prematurely severed.
         final_scores: Dict[str, float] = {}
         detailed_scores: Dict[str, TableScore] = {}
         fused_map = {c.table_name: c for c in fused}
@@ -124,7 +172,6 @@ class ConfidenceGatedPruner:
             is_bridge = t_name in expansion.injected_bridge_tables
 
             if is_bridge:
-                # Inherit a portion of the highest connected candidate neighbor's score
                 neighbors = [n for n, _ in self.schema.get_fk_neighbors(t_name) if n in raw_rerank_scores]
                 neighbor_max = max([raw_rerank_scores[n] for n in neighbors], default=0.5)
                 calibrated = max(ce_score, round(neighbor_max * self.bridge_score_retention, 4))
@@ -145,12 +192,12 @@ class ConfidenceGatedPruner:
                 injected_reason=expansion.bridge_reasons.get(t_name),
             )
 
-        metadata["step3_cross_encoder_ms"] = round((time.time() - t2) * 1000, 2)
+        metadata["step3_cross_encoder_ms"] = round((time.time() - t3) * 1000, 2)
 
         # -------------------------------------------------------------
-        # Step 4: Subgraph Variance Calculation (The Routing Gate)
+        # Step 4: Subgraph Margin Calculation (Delta = S1 - S2) & Routing
         # -------------------------------------------------------------
-        t3 = time.time()
+        t4 = time.time()
         clusters = self.cluster_extractor.extract_clusters(
             expanded_table_names, final_scores
         )
@@ -158,28 +205,25 @@ class ConfidenceGatedPruner:
         (
             decision,
             reason,
-            confidence_gap,
+            margin,
             subgraph_variance,
             primary_subg,
             runner_up_subg,
         ) = self.variance_gate.evaluate(clusters)
 
-        metadata["step4_variance_gate_ms"] = round((time.time() - t3) * 1000, 2)
+        metadata["step4_variance_gate_ms"] = round((time.time() - t4) * 1000, 2)
         metadata["total_pipeline_ms"] = round((time.time() - start_time) * 1000, 2)
 
         # Determine which tables to pass forward
         if decision == RoutingDecision.DECO_SEARCH and primary_subg:
-            # Confident: Pass the primary subgraph's tables + any high scoring tables
             selected_set = set(primary_subg.tables)
             for t_name, sc in final_scores.items():
                 if sc >= 0.70:
                     selected_set.add(t_name)
             selected_tables = sorted(list(selected_set))
         else:
-            # Ambiguous / Spider-Agent: pass all candidate tables involved in competing paths
             selected_tables = sorted(list(expanded_table_names))
 
-        # Generate pruned DDL
         pruned_schema = self.schema.filter_schema(selected_tables)
         pruned_ddl = pruned_schema.to_ddl()
 
@@ -189,10 +233,13 @@ class ConfidenceGatedPruner:
             bridge_tables=expansion.injected_bridge_tables,
             table_scores=final_scores,
             detailed_scores=detailed_scores,
+            column_pruning=col_pruning_map,
+            miniaturized_representations=miniaturized_reps,
             clusters=clusters,
             primary_subgraph=primary_subg,
             runner_up_subgraph=runner_up_subg,
-            confidence_gap=confidence_gap,
+            margin=margin,
+            confidence_gap=margin,
             subgraph_variance=subgraph_variance,
             routing_decision=decision,
             routing_reason=reason,

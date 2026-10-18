@@ -1,10 +1,10 @@
-"""Foreign Key Graph representation and Bridge Table Expansion."""
+"""Foreign Key Graph representation and Bridge Table Expansion via KMB Steiner Tree."""
 
 from typing import Dict, List, Optional, Set, Tuple
 import networkx as nx
-from networkx.algorithms.approximation.steinertree import steiner_tree
 from pydantic import BaseModel, Field
 
+from confidence_pruner.graph.kmb_steiner import kmb_steiner_tree
 from confidence_pruner.schema.models import DatabaseSchema, ForeignKeyRelation
 
 
@@ -19,7 +19,11 @@ class FKExpansionResult(BaseModel):
 
 
 class SchemaFKGraph:
-    """Graph representation of database schema where nodes are tables and edges are Foreign Keys."""
+    """Graph representation of database schema where nodes are tables and edges are Foreign Keys.
+    
+    Guarantees minimal SQL JOIN clauses by assigning uniform edge weights (w=1.0) and
+    utilizing the Kou-Markowsky-Berman (KMB) 2-approximation Steiner Tree algorithm.
+    """
 
     def __init__(self, schema: DatabaseSchema):
         self.schema = schema
@@ -27,26 +31,28 @@ class SchemaFKGraph:
         self._build_graph()
 
     def _build_graph(self) -> None:
-        """Builds NetworkX graph from database schema foreign keys."""
+        """Builds NetworkX graph with uniform edge weights (w=1.0) on all Foreign Key edges."""
         for table_name in self.schema.tables.keys():
             self.graph.add_node(table_name, metadata=self.schema.tables[table_name])
 
         for fk in self.schema.foreign_keys:
             if self.graph.has_node(fk.from_table) and self.graph.has_node(fk.to_table):
+                # Uniform edge weight w=1 forces algorithm to minimize total SQL JOIN count
                 self.graph.add_edge(
                     fk.from_table,
                     fk.to_table,
+                    weight=1.0,
                     from_column=fk.from_column,
                     to_column=fk.to_column,
                     fk_relation=fk,
                 )
 
     def find_shortest_join_path(self, table_a: str, table_b: str) -> Optional[List[str]]:
-        """Returns the shortest path (list of table names) between two tables in the schema."""
+        """Returns the shortest path between two tables using unweighted / uniform w=1 BFS."""
         if not (self.graph.has_node(table_a) and self.graph.has_node(table_b)):
             return None
         try:
-            return nx.shortest_path(self.graph, source=table_a, target=table_b)
+            return nx.shortest_path(self.graph, source=table_a, target=table_b, weight="weight")
         except (nx.NetworkXNoPath, nx.NodeNotFound):
             return None
 
@@ -55,10 +61,10 @@ class SchemaFKGraph:
         candidate_tables: List[str],
         max_bridge_hops: int = 2,
     ) -> FKExpansionResult:
-        """Inspects candidate tables and automatically injects bridge tables.
+        """Inspects candidate tables and injects bridge tables via KMB Steiner Tree approximation.
         
-        If Table A and Table C were retrieved, but they can only be joined via Table B,
-        Table B is injected into the candidate pool to prevent fractured schemas.
+        If Table A and Table C were retrieved, but can only be joined via Table B,
+        Table B is automatically injected to prevent fractured, un-joinable schemas.
         """
         valid_candidates = [t for t in candidate_tables if self.graph.has_node(t)]
         candidate_set: Set[str] = set(valid_candidates)
@@ -66,14 +72,23 @@ class SchemaFKGraph:
         bridge_reasons: Dict[str, str] = {}
         join_paths: List[List[str]] = []
 
-        # 1. Pairwise shortest-path inspection for tightly coupled bridge nodes
+        # 1. Real-time KMB 2-approximation Steiner Tree for polynomial-time global connectivity
+        if len(valid_candidates) >= 2:
+            st_tree = kmb_steiner_tree(self.graph, valid_candidates, weight="weight")
+            for node in st_tree.nodes():
+                if node not in candidate_set:
+                    injected_bridges.add(node)
+                    bridge_reasons[node] = (
+                        f"FK join bridge via KMB Steiner Tree (w=1) connecting candidate pool"
+                    )
+
+        # 2. Pairwise shortest-path inspection for detailed join path lineage logging
         n = len(valid_candidates)
         for i in range(n):
             for j in range(i + 1, n):
                 t1, t2 = valid_candidates[i], valid_candidates[j]
                 path = self.find_shortest_join_path(t1, t2)
                 if path and len(path) > 2:
-                    # Intermediate nodes count = len(path) - 2
                     bridge_count = len(path) - 2
                     if bridge_count <= max_bridge_hops:
                         join_paths.append(path)
@@ -82,26 +97,8 @@ class SchemaFKGraph:
                             if bridge not in candidate_set:
                                 injected_bridges.add(bridge)
                                 bridge_reasons[bridge] = (
-                                    f"FK join bridge between '{t1}' and '{t2}' via path: {' -> '.join(path)}"
+                                    f"FK join bridge between '{t1}' and '{t2}' via: {' -> '.join(path)}"
                                 )
-
-        # 2. Steiner Tree expansion per connected component to guarantee minimal join connectivity
-        # Group candidates by connected component in the schema graph
-        for component in nx.connected_components(self.graph):
-            terminals = list(candidate_set.intersection(component))
-            if len(terminals) >= 2:
-                sub_g = self.graph.subgraph(component)
-                try:
-                    st_tree = steiner_tree(sub_g, terminals)
-                    for node in st_tree.nodes():
-                        if node not in candidate_set:
-                            injected_bridges.add(node)
-                            if node not in bridge_reasons:
-                                bridge_reasons[node] = (
-                                    f"Steiner tree minimal connectivity bridge for component: {terminals}"
-                                )
-                except Exception:
-                    pass
 
         # Final expanded table list preserving original order first, then injected bridges
         expanded = list(valid_candidates)

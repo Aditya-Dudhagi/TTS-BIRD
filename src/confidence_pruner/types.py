@@ -33,6 +33,17 @@ class SubgraphCluster(BaseModel):
     table_scores: Dict[str, float] = Field(default_factory=dict)
 
 
+class ColumnPruningResult(BaseModel):
+    """Micro-retrieval result: column-level pruning for a single table."""
+    table_name: str
+    primary_keys: List[str] = Field(default_factory=list)
+    foreign_keys: List[str] = Field(default_factory=list)
+    relevant_columns: List[str] = Field(default_factory=list)
+    pruned_columns: List[str] = Field(default_factory=list)
+    miniaturized_text: str = ""
+    column_similarities: Dict[str, float] = Field(default_factory=dict)
+
+
 class PruningResult(BaseModel):
     """Output contract of the Confidence-Gated Pruner."""
     query: str
@@ -41,11 +52,16 @@ class PruningResult(BaseModel):
     table_scores: Dict[str, float] = Field(default_factory=dict)
     detailed_scores: Dict[str, TableScore] = Field(default_factory=dict)
     
-    # Subgraph Variance & Routing Analysis
+    # Step 2.5: Micro-Retrieval (Column Pruning)
+    column_pruning: Dict[str, ColumnPruningResult] = Field(default_factory=dict)
+    miniaturized_representations: Dict[str, str] = Field(default_factory=dict)
+    
+    # Step 4: Subgraph Decision Math & Routing Analysis
     clusters: List[SubgraphCluster] = Field(default_factory=list)
     primary_subgraph: Optional[SubgraphCluster] = None
     runner_up_subgraph: Optional[SubgraphCluster] = None
-    confidence_gap: float = 0.0
+    margin: float = 0.0  # Exact decision boundary: Delta = S1 - S2
+    confidence_gap: float = 0.0  # Alias for backward compatibility
     subgraph_variance: float = 0.0
     
     # Routing decision

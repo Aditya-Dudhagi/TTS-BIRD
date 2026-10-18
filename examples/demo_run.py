@@ -1,10 +1,11 @@
-"""Demonstration of Component 1: Confidence-Gated Pruner.
+"""Demonstration of Component 1: Confidence-Gated Pruner (Thesis-Grade Upgrades).
 
 Runs the complete 4-step pipeline:
-1. Parallel Hybrid Search (BM25 + Dense + RRF)
-2. Foreign Key Expansion (Steiner Tree / Shortest Path Bridge Injection)
-3. Cross-Encoder Re-ranking (Calibrated Scoring)
-4. Subgraph Variance Calculation (Routing to DecoSearch vs Spider-Agent)
+1. Macro-Retrieval: Parallel Hybrid Search (BM25 + Dense + RRF + Dynamic Knee Cutoff)
+2. Graph Topology: FK Expansion (KMB 2-Approximation Steiner Tree with uniform w=1)
+2.5 Micro-Retrieval: Intra-Table Column Pruning (Structural Key Immunity & Dynamic Threshold > 0.30)
+3. Precision Scoring: Cross-Encoder Re-ranking on Miniaturized Serialization Templates (<512 tokens)
+4. Decision Math: Subgraph Margin Calculation (Delta = S1 - S2) & Routing Gate
 """
 
 from pathlib import Path
@@ -14,19 +15,23 @@ from confidence_pruner.types import RoutingDecision
 
 
 def print_section(title: str):
-    print("\n" + "=" * 80)
+    print("\n" + "=" * 85)
     print(f" {title}")
-    print("=" * 80)
+    print("=" * 85)
 
 
 def run_demo():
     schema_path = Path(__file__).parent / "enterprise_schema.json"
     schema = SchemaLoader.from_json_file(schema_path)
     
+    # Initialize with dynamic knee-finding and intra-table column pruning enabled
     pruner = ConfidenceGatedPruner(
         schema=schema,
-        top_k_candidates=6,
+        use_dynamic_knee=True,
+        min_candidates=3,
+        max_candidates=20,
         max_bridge_hops=2,
+        column_similarity_threshold=0.30,
         variance_threshold=0.18,
         dense_backend="fast",
         cross_encoder_backend="fast",
@@ -34,15 +39,15 @@ def run_demo():
 
     test_queries = [
         (
-            "Scenario 1: High Subgraph Variance (Single clear join path)",
+            "Scenario 1: High Subgraph Margin (Single unambiguous join path)",
             "Find the total invoice amounts and renewal dates for all enterprise subscription plans",
         ),
         (
-            "Scenario 2: Low Subgraph Variance (Competing join paths / Ambiguity)",
+            "Scenario 2: Low Subgraph Margin (Competing join paths / Ambiguity)",
             "Show total customer spend and cancellation details for inactive client accounts",
         ),
         (
-            "Scenario 3: FK Expansion / Bridge Injection (Failsafe)",
+            "Scenario 3: Graph Topology Failsafe (KMB Steiner Tree Bridge Injection)",
             "List customer email addresses and the merchandise products they purchased",
         ),
     ]
@@ -53,33 +58,51 @@ def run_demo():
         
         result = pruner.prune(query)
 
-        print("[Step 1: Hybrid Search]")
-        print(f"  Fused Candidates (RRF): {', '.join(result.execution_metadata['step1_fused_candidates'][:6])}")
+        # Step 1
+        print("[Step 1: Macro-Retrieval - Parallel Hybrid Search with Dynamic Knee Cutoff]")
+        print(f"  Fused Candidates (RRF): {', '.join(result.execution_metadata['step1_fused_candidates'])}")
+        knee_meta = result.execution_metadata.get("step1_knee_cutoff_metadata", {})
+        print(f"  Dynamic Knee Cutoff: Truncated at index {knee_meta.get('knee_index')} via rule '{knee_meta.get('method')}'")
         print(f"  Latency: {result.execution_metadata['step1_hybrid_search_ms']} ms")
 
-        print("\n[Step 2: Foreign Key Expansion]")
+        # Step 2
+        print("\n[Step 2: Graph Topology - FK Expansion via KMB Steiner Tree (w=1)]")
         if result.bridge_tables:
             print(f"  Injected Bridge Tables: {', '.join(result.bridge_tables)}")
             for b in result.bridge_tables:
                 print(f"    - {b}: {result.detailed_scores[b].injected_reason}")
         else:
-            print("  No bridge injection needed; candidate tables already connected.")
+            print("  Candidate tables already form a connected join graph (0 bridge tables needed).")
         print(f"  Latency: {result.execution_metadata['step2_fk_expansion_ms']} ms")
 
-        print("\n[Step 3: Cross-Encoder Precision Scoring]")
+        # Step 2.5
+        print("\n[Step 2.5: Micro-Retrieval - Intra-Table Column Pruning]")
+        print("  Structural Key Immunity: PK and FK columns are 100% immune from pruning.")
+        for t_name in result.selected_tables[:3]:
+            col_res = result.column_pruning.get(t_name)
+            if col_res:
+                print(f"  - Table [{t_name}]:")
+                print(f"      Immune Keys: PK=[{', '.join(col_res.primary_keys)}], FK=[{len(col_res.foreign_keys)} edges]")
+                print(f"      Retained Relevant Columns: {len(col_res.relevant_columns)} kept, {len(col_res.pruned_columns)} stripped")
+                print(f"      Miniaturized Template:\n        \"{col_res.miniaturized_text}\"")
+        print(f"  Latency: {result.execution_metadata['step2_5_column_pruning_ms']} ms")
+
+        # Step 3
+        print("\n[Step 3: Precision Scoring - Cross-Encoder on Miniaturized Templates]")
         for t in result.selected_tables[:6]:
             sc = result.table_scores.get(t, 0.0)
             is_b = " (FK Bridge)" if t in result.bridge_tables else ""
             print(f"  - {t:<22} score: {sc:.4f}{is_b}")
         print(f"  Latency: {result.execution_metadata['step3_cross_encoder_ms']} ms")
 
-        print("\n[Step 4: Subgraph Variance & Routing Gate]")
+        # Step 4
+        print("\n[Step 4: Decision Math - Subgraph Margin (Delta = S1 - S2) & Routing Gate]")
         print(f"  Candidate Subgraphs Found: {len(result.clusters)}")
         for idx, c in enumerate(result.clusters, 1):
             print(f"    Cluster {idx}: {c.join_path_summary} -> Aggregate Score: {c.aggregate_score:.4f}")
         
-        print(f"\n  Confidence Gap:    {result.confidence_gap:.4f}")
-        print(f"  Subgraph Variance: {result.subgraph_variance:.4f}")
+        print(f"\n  Exact Subgraph Margin (Delta = S1 - S2): {result.margin:.4f}")
+        print(f"  Decision Threshold (tau):                0.1800")
         
         if result.routing_decision == RoutingDecision.DECO_SEARCH:
             print(f"\n  >>> ROUTING DECISION: \033[92m[{result.routing_decision.value}]\033[0m")
@@ -88,7 +111,7 @@ def run_demo():
             
         print(f"  Reason: {result.routing_reason}")
         print(f"\n  Total Latency: {result.execution_metadata['total_pipeline_ms']} ms")
-        print("-" * 80)
+        print("-" * 85)
 
 
 if __name__ == "__main__":

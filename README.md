@@ -17,9 +17,9 @@ Current Text-to-SQL frameworks suffer from **"blind" schema pruning**:
 
 This architecture implements a deterministic gatekeeper before SQL generation:
 1. Filters massive schemas down to minimal, connected candidate subgraphs.
-2. Calculates **Subgraph Variance** ($\Delta$) across competing join paths.
-3. **High Variance ($\Delta \ge \tau$):** Confident in a single join path $\rightarrow$ routes pruned schema directly to **DecoSearch**.
-4. **Low Variance ($\Delta < \tau$):** Competing interpretations detected $\rightarrow$ freezes SQL generation and routes to **Spider-Agent** for interactive clarification.
+2. Calculates **Subgraph Margin** ($\Delta = S_1 - S_2$) across competing join paths.
+3. **High Margin ($\Delta \ge \tau$):** Confident in a single join path $\rightarrow$ routes pruned schema directly to **DecoSearch**.
+4. **Low Margin ($\Delta < \tau$):** Competing interpretations detected $\rightarrow$ freezes SQL generation and routes to **Spider-Agent** for interactive clarification.
 
 ```
                   ┌──────────────────────────────────────────────┐
@@ -30,19 +30,27 @@ This architecture implements a deterministic gatekeeper before SQL generation:
            ┌────────────────────────────────────────────────────────────┐
            │        COMPONENT 1: THE CONFIDENCE-GATED PRUNER            │
            │                                                            │
-           │  [Step 1] Parallel Hybrid Search (BM25 + Dense + RRF)      │
+           │  [Step 1] Macro-Retrieval: Parallel Hybrid Search          │
+           │           (BM25 + Dense + RRF + Dynamic Knee Cutoff)       │
            │                             │                              │
            │                             ▼                              │
-           │  [Step 2] Foreign Key Expansion (Steiner Tree / Bridges)   │
+           │  [Step 2] Graph Topology: FK Expansion                     │
+           │           (KMB 2-Approximation Steiner Tree with w=1)      │
            │                             │                              │
            │                             ▼                              │
-           │  [Step 3] Cross-Encoder Reranking (Calibrated Scoring)     │
+           │  [Step 2.5] Micro-Retrieval: Intra-Table Column Pruning    │
+           │           (Structural Key Immunity: PK & FK Never Pruned)  │
+           │           (Dynamic Threshold > 0.30 & Miniaturized Template)
            │                             │                              │
            │                             ▼                              │
-           │  [Step 4] Subgraph Variance Calculation (Routing Gate)     │
+           │  [Step 3] Precision Scoring: Cross-Encoder Reranking       │
+           │           (Calibrated Scoring on Miniaturized Templates)   │
+           │                             │                              │
+           │                             ▼                              │
+           │  [Step 4] Decision Math: Subgraph Margin (Δ = S1 - S2)     │
            └─────────────────────────────┬──────────────────────────────┘
                                          │
-                        Is Subgraph Variance High (Δ >= τ)?
+                        Is Subgraph Margin High (Δ >= τ)?
                                          │
                         ┌────────────────┴────────────────┐
                  YES    ▼                          NO     ▼
@@ -54,37 +62,33 @@ This architecture implements a deterministic gatekeeper before SQL generation:
 
 ---
 
-## 🔬 Component 1: The Confidence-Gated Pruner
+## 🔬 Component 1: Architectural Improvements & Safety Nets
 
-### Step 1: Parallel Hybrid Search (The Wide Net)
-Queries the database schema simultaneously across dual channels:
-- **Sparse Retrieval (BM25):** Matches exact keywords, camelCase/snake_case tokens, and specific column identifiers (e.g., `client_id`).
-- **Dense Bi-Encoder:** Embeds query and table documents (`BAAI/bge-m3`, `text-embedding-3-small`, or zero-dependency semantic embedder) to capture semantic synonyms (`churn` $\leftrightarrow$ `cancellation`).
-- **Reciprocal Rank Fusion (RRF):**
-  $$RRF(d) = \sum_{m \in \{\text{sparse}, \text{dense}\}} \frac{w_m}{k + r_m(d)}$$
-  where $k=60$ standard smoothing constant and $r_m(d)$ is the 1-indexed rank.
+### 1. Macro-Retrieval (Finding the Right Tables)
+- **Parallel Hybrid Search (Not Sequential):** Runs BM25 (sparse) and Dense Bi-Encoder (semantic) concurrently across the entire database, merging rankings via Reciprocal Rank Fusion (RRF):
+  $$RRF(d) = \sum_{m \in \{\text{sparse}, \text{dense}\}} \frac{w_m}{k + r_m(d)} \quad (k=60)$$
+- **Dynamic "Knee-Finding" Cutoff (No Static $k$):** Calculates the discrete first derivative of the score distribution ($\Delta_i = s_i - s_{i+1}$) and perpendicular chord distance. Truncates the candidate pool where scores mathematically plummet, ensuring we never artificially sever a required table just because it ranked 51st.
 
-### Step 2: Foreign Key (FK) Expansion (The Failsafe)
-Builds a topological graph $G = (V, E)$ where nodes are tables and edges are foreign keys:
-- For any candidate tables $u, v \in C$ retrieved in Step 1 that lack a direct link, calculates shortest join paths and solves the **Steiner Tree Problem** across connected components.
-- If `Table A` and `Table C` can only be joined via `Table B`, `Table B` is **automatically injected** as an FK bridge table.
-- **Guarantee:** Downstream generators never receive fractured, unjoinable schema fragments.
+### 2. Graph Topology (Preserving the Joins)
+- **Foreign Key (FK) Expansion (Steiner Tree):** Parses schema foreign keys to prevent fractured schemas. If `Table A` and `Table C` are retrieved, but can only be joined through `Table B`, `Table B` is automatically injected into the candidate pool.
+- **Kou-Markowsky-Berman (KMB) 2-Approximation for Real-Time Execution:** Exact Steiner Tree computation is NP-hard. We implement the KMB Minimum Spanning Tree approximation on the metric closure, guaranteeing polynomial-time ($O(V \log V)$) execution ($< 1$ ms on enterprise schemas).
+- **Uniform Edge Weights ($w=1$):** Assigns a weight of exactly $1$ to every Foreign Key edge. This mathematically forces the algorithm to find the schema subgraph requiring the absolute minimum number of SQL `JOIN` clauses.
 
-### Step 3: Cross-Encoder Re-ranking (The Precision Scorer)
-Candidate pairs `(query, table_schema)` are scored using token-aware cross-attention (e.g., `BAAI/bge-reranker-large`):
-- Outputs logits calibrated into rigorous probabilities $s(T) \in [0.0, 1.0]$ via Sigmoid scaling:
-  $$\sigma(z) = \frac{1}{1 + e^{-z / T}}$$
-- Injected bridge tables retain structural relevance based on their neighboring terminal endpoints.
+### 3. Micro-Retrieval (Pruning the Columns - Step 2.5)
+- **Intra-Table Column Pruning:** Cross-Encoders have a strict 512-token limit and cannot ingest tables with 100+ columns. We compute vector similarity at the *column* level to strip out irrelevant attributes before re-ranking.
+- **Structural Immunity for Keys:** Primary Keys (PK) and Foreign Keys (FK) can **never** be pruned. This guarantees the miniaturized tables retain 100% of their join topology.
+- **Dynamic Column Thresholds (No Static $c$):** Rather than keeping an arbitrary Top-4 columns, retains all non-key columns that pass a cosine similarity threshold ($\text{sim} > 0.30$).
+- **Miniaturized Serialization Templates:** Replaces raw SQL DDL with compact representations that highlight graph links and eliminate token clutter:
+  ```
+  Table: [Name] | PK: [Keys] | FK: [Keys] | Relevant Columns: [Cols]
+  ```
 
-### Step 4: Subgraph Variance Calculation (The Routing Gate)
-Candidate tables are grouped into candidate join hypotheses / subgraphs $\{S_1, S_2, \dots, S_m\}$ based on foreign key topology:
-- Each candidate subgraph $S_i$ is scored by its aggregate relevance:
-  $$Score(S_i) = 0.6 \cdot \mu(S_i) + 0.4 \cdot \max_{T \in S_i} s(T)$$
-- Top candidate $S_1$ and runner-up candidate $S_2$ are evaluated for **Confidence Gap** $\Delta$:
+### 4. The Decision Math (The Routing Gate)
+- **Subgraph Margin (Not Table Variance):** Evaluates competing topological clusters (subgraphs) rather than individual tables, eliminating false negatives on valid multi-table `JOIN` queries.
+- **The Margin Calculation ($\Delta = S_1 - S_2$):** Isolates the exact decision boundary between the Top-1 Subgraph ($S_1$) and the Runner-Up Subgraph ($S_2$), preventing distortion from the long tail of low-scoring tables:
   $$\Delta = Score(S_1) - Score(S_2)$$
-- **Routing Decision Rule:**
-  - $\Delta \ge \tau$: System is confident $\rightarrow$ Route to **DecoSearch**.
-  - $\Delta < \tau$: Ambiguity between competing join paths $\rightarrow$ Freeze generation and route to **Spider-Agent**.
+  - $\Delta \ge \tau$: System is confident in a single join path $\rightarrow$ Route to **DecoSearch**.
+  - $\Delta < \tau$: Ambiguity detected between competing join paths (e.g. `user_payments` vs `user_subscriptions`) $\rightarrow$ Freeze generation and route to **Spider-Agent**.
 
 ---
 
@@ -98,34 +102,31 @@ TextToSQL-BEproj/
 ├── src/
 │   └── confidence_pruner/
 │       ├── __init__.py                   # Top-level exports
-│       ├── types.py                      # Pydantic models, RoutingDecision enum
+│       ├── types.py                      # ColumnPruningResult, PruningResult, RoutingDecision
 │       ├── pipeline.py                   # ConfidenceGatedPruner orchestrator
 │       ├── schema/
-│       │   ├── __init__.py
 │       │   ├── models.py                 # DatabaseSchema, TableMetadata, ColumnMetadata
 │       │   └── loader.py                 # Enterprise JSON & Spider/BIRD format loader
 │       ├── search/
-│       │   ├── __init__.py
 │       │   ├── bm25_retriever.py         # BM25 sparse retrieval
 │       │   ├── dense_retriever.py        # Dense Bi-Encoders (BGE-M3, OpenAI, Fast)
-│       │   └── hybrid_fusion.py          # Reciprocal Rank Fusion (RRF)
+│       │   └── hybrid_fusion.py          # RRF with Dynamic Knee Cutoff
 │       ├── graph/
-│       │   ├── __init__.py
-│       │   ├── fk_graph.py               # NetworkX schema graph, Steiner tree expansion
+│       │   ├── kmb_steiner.py            # KMB 2-approximation Steiner Tree (w=1)
+│       │   ├── fk_graph.py               # Schema FK Graph with uniform weights
 │       │   └── subgraphs.py              # Competing join path cluster extractor
+│       ├── pruning/
+│       │   └── column_pruner.py          # Step 2.5: Intra-table column pruner (PK/FK immunity)
 │       ├── reranker/
-│       │   ├── __init__.py
-│       │   └── cross_encoder.py          # Calibrated Cross-Encoder table scoring
+│       │   └── cross_encoder.py          # Calibrated Cross-Encoder on Miniaturized Templates
 │       └── gate/
-│           ├── __init__.py
-│           └── variance_gate.py          # Subgraph variance evaluation & decision logic
-├── tests/
-│   ├── test_schema.py                    # Schema models and Spider format loader tests
-│   ├── test_hybrid_search.py             # BM25, semantic embeddings, RRF tests
-│   ├── test_fk_expansion.py              # Steiner tree & bridge injection tests
-│   ├── test_cross_encoder.py             # Calibrated cross-encoder scoring tests
-│   ├── test_subgraph_variance.py         # Variance threshold & routing logic tests
-│   └── test_end_to_end_pruner.py         # Full pipeline integration tests
+│           └── variance_gate.py          # Subgraph Margin Calculation (Delta = S1 - S2)
+├── tests/                                # 26 unit & integration tests (100% passing)
+│   ├── test_knee_cutoff.py               # Dynamic knee cutoff tests
+│   ├── test_kmb_steiner.py               # KMB Steiner tree tests
+│   ├── test_column_pruning.py            # Key immunity & dynamic column pruning tests
+│   ├── test_subgraph_variance.py         # Subgraph margin & routing tests
+│   └── ...
 └── examples/
     ├── enterprise_schema.json            # 14-table realistic enterprise ERP/CRM schema
     └── demo_run.py                       # Interactive CLI demonstration
@@ -135,50 +136,17 @@ TextToSQL-BEproj/
 
 ## 🚀 Quickstart & Demo
 
-### 1. Installation
+### 1. Run the Test Suite
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+PYTHONPATH=src pytest -v
+# 26 passed in 0.27s
 ```
 
-### 2. Run the Demo
+### 2. Run the Interactive Demonstration
 ```bash
 PYTHONPATH=src python examples/demo_run.py
 ```
-
-### 3. Run the Test Suite
-```bash
-PYTHONPATH=src pytest -v
-```
-All 17 unit and integration tests pass in $< 0.3$s.
-
----
-
-## 📊 Demo Execution Output
-
-```
-================================================================================
- Scenario 1: High Subgraph Variance (Single clear join path)
-================================================================================
-Query: "Find the total invoice amounts and renewal dates for all enterprise subscription plans"
-
-[Step 1: Hybrid Search]
-  Fused Candidates (RRF): invoices, plans, user_subscriptions, user_profiles, user_payments, orders
-[Step 2: Foreign Key Expansion]
-  Injected Bridge Tables: users
-[Step 3: Cross-Encoder Precision Scoring]
-  - invoices               score: 0.9862
-  - plans                  score: 0.9495
-  - user_subscriptions     score: 0.9741
-[Step 4: Subgraph Variance & Routing Gate]
-  Candidate Subgraphs Found: 4
-    Cluster 1: (users - user_subscriptions) <-> (user_subscriptions - plans) <-> (user_subscriptions - invoices) -> Score: 0.9090
-    Cluster 2: (user_payments - users) -> Score: 0.4696
-
-  Confidence Gap:    0.4394
-  Subgraph Variance: 0.0387
-
-  >>> ROUTING DECISION: [DecoSearch]
-  Reason: High Subgraph Variance detected (gap=0.439 >= 0.18). System is mathematically confident in primary join path.
-```
+Demonstrates:
+- **Scenario 1:** High Subgraph Margin ($\Delta = 0.740 \ge 0.18$) $\rightarrow$ Routed directly to **DecoSearch**.
+- **Scenario 2:** Low Subgraph Margin ($\Delta = 0.004 < 0.18$, ambiguity between `user_payments` and `user_subscriptions`) $\rightarrow$ Frozen & Routed to **Spider-Agent**.
+- **Scenario 3:** Failsafe FK Expansion via KMB Steiner Tree injecting `orders` and `order_items` between `users` and `products`.

@@ -12,9 +12,10 @@ class SubgraphClusterExtractor:
     
     A candidate join subgraph represents a coherent hypothesis (join tree) for satisfying
     the query. Competing hypotheses arise when:
-    1. Multiple distinct branches extend from a core hub entity (e.g., users -> payments vs users -> subscriptions).
+    1. A central router hub (e.g. users) branches into multiple distinct business domains
+       (e.g., users + payments vs users + subscriptions vs users + orders).
     2. Candidate tables reside in disjoint connected components.
-    3. Multiple alternative paths connect the same terminal entities.
+    3. Distinct join trees have competing aggregate relevance scores.
     """
 
     def __init__(self, schema: DatabaseSchema):
@@ -31,7 +32,8 @@ class SubgraphClusterExtractor:
         candidate_tables: List[str],
         table_scores: Dict[str, float],
         min_table_score: float = 0.05,
-        core_threshold: float = 0.50,
+        min_hub_score: float = 0.50,
+        complementary_threshold: float = 0.75,
     ) -> List[SubgraphCluster]:
         """Extracts competing join path subgraphs from scored candidate tables."""
         active_tables = [
@@ -51,9 +53,8 @@ class SubgraphClusterExtractor:
             comp_nodes = list(comp)
             comp_subg = induced.subgraph(comp_nodes)
 
-            # Check if this component has multiple distinct semantic branches from a hub entity
             branch_hypotheses = self._extract_branch_hypotheses(
-                comp_subg, table_scores, core_threshold
+                comp_subg, table_scores, min_hub_score, complementary_threshold
             )
 
             if len(branch_hypotheses) > 1:
@@ -84,45 +85,84 @@ class SubgraphClusterExtractor:
         self,
         subgraph: nx.Graph,
         table_scores: Dict[str, float],
-        core_threshold: float,
+        min_hub_score: float,
+        complementary_threshold: float,
     ) -> List[Tuple[List[str], List[Tuple[str, str]]]]:
-        """Identifies distinct branch hypotheses stemming from a central hub entity.
+        """Identifies distinct business domain branch hypotheses stemming from a central router hub.
         
-        Example: If 'users' (score 0.7) connects to:
-          Branch A: {'user_subscriptions', 'plans', 'invoices'} (all relevant to subscriptions)
-          Branch B: {'user_payments', 'payment_methods'} (relevant to payments)
-        This separates Branch A and Branch B into competing join hypotheses.
+        Distinguishes complementary co-joined tables from competing domain paths:
+        - Within a domain (e.g. plans + user_subscriptions + invoices), if multiple branches
+          both score above complementary_threshold (>= 0.75), they are co-joined into a single tree.
+        - Distinct competing domains (e.g. payments vs subscriptions) form alternative hypotheses.
         """
         if subgraph.number_of_nodes() <= 2:
             return [(list(subgraph.nodes()), list(subgraph.edges()))]
 
-        # Candidate hubs are nodes with degree >= 2
         hubs = [n for n, deg in subgraph.degree() if deg >= 2]
         if not hubs:
             return [(list(subgraph.nodes()), list(subgraph.edges()))]
 
-        # Prioritize the most central hub
-        hub = max(hubs, key=lambda h: (subgraph.degree(h), table_scores.get(h, 0.0)))
+        # Prioritize root router hubs (e.g., 'users' connecting multiple business domains)
+        root_entities = {"users", "accounts", "clients", "customers"}
+        router_hubs = [
+            h for h in subgraph.nodes()
+            if h.lower() in root_entities and subgraph.degree(h) >= 2 and table_scores.get(h, 0.0) >= min_hub_score
+        ]
+        
+        if router_hubs:
+            hub = router_hubs[0]
+        else:
+            branching_hubs = [
+                n for n, deg in subgraph.degree()
+                if deg >= 3 and table_scores.get(n, 0.0) >= min_hub_score
+            ]
+            if not branching_hubs:
+                return [(list(subgraph.nodes()), list(subgraph.edges()))]
+            hub = max(branching_hubs, key=lambda h: (subgraph.degree(h), table_scores.get(h, 0.0)))
+        
         neighbors = list(subgraph.neighbors(hub))
         if len(neighbors) < 2:
             return [(list(subgraph.nodes()), list(subgraph.edges()))]
 
-        # Disconnect the hub to discover peripheral branch components
         g_no_hub = subgraph.copy()
         g_no_hub.remove_node(hub)
         branch_components = list(nx.connected_components(g_no_hub))
 
         if len(branch_components) <= 1:
-            # Fully interconnected / cycle; keep as single cohesive graph
             return [(list(subgraph.nodes()), list(subgraph.edges()))]
 
-        # Check if the branches represent competing hypotheses or if multiple branches are mutually high-scoring
-        # Each branch combined with the central hub forms a distinct candidate join path
+        # Evaluate branch average scores
+        branch_scores = []
+        for b in branch_components:
+            avg_s = sum(table_scores.get(n, 0.0) for n in b) / len(b)
+            branch_scores.append((avg_s, b))
+
+        is_root_router = hub.lower() in root_entities
+        high_branches = [b for avg_s, b in branch_scores if avg_s >= complementary_threshold]
+        low_branches = [b for avg_s, b in branch_scores if avg_s < complementary_threshold]
+
         hypotheses: List[Tuple[List[str], List[Tuple[str, str]]]] = []
-        for branch in branch_components:
-            branch_nodes = sorted(list(branch) + [hub])
-            branch_subg = subgraph.subgraph(branch_nodes)
-            hypotheses.append((branch_nodes, list(branch_subg.edges())))
+
+        if not is_root_router and len(high_branches) >= 2:
+            # Complementary co-joined join tree
+            co_nodes: Set[str] = set([hub])
+            for b in high_branches:
+                co_nodes.update(b)
+            co_list = sorted(list(co_nodes))
+            co_subg = subgraph.subgraph(co_list)
+            hypotheses.append((co_list, list(co_subg.edges())))
+
+            # Peripheral low branches form competing runner-ups without artificially borrowing S1's core hub
+            for b in low_branches:
+                b_nodes = sorted(list(b))
+                b_subg = subgraph.subgraph(b_nodes)
+                hypotheses.append((b_nodes, list(b_subg.edges())))
+        else:
+            # Each branch represents an alternative domain hypothesis
+            for b in branch_components:
+                branch_nodes = sorted(list(branch_nodes if False else b) + [hub])
+                branch_subg = subgraph.subgraph(branch_nodes)
+                hypotheses.append((branch_nodes, list(branch_subg.edges())))
 
         return hypotheses
 
@@ -137,7 +177,6 @@ class SubgraphClusterExtractor:
         scores = {n: table_scores.get(n, 0.0) for n in nodes}
         
         if nodes:
-            # Weighted average: 60% mean score, 40% top table score
             mean_score = sum(scores.values()) / len(nodes)
             max_score = max(scores.values())
             aggregate = 0.6 * mean_score + 0.4 * max_score

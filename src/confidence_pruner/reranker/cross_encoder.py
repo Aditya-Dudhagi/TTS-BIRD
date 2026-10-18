@@ -8,6 +8,12 @@ from typing import Dict, List, Optional, Tuple
 from confidence_pruner.schema.models import DatabaseSchema, TableMetadata
 
 
+STOP_WORDS = {
+    "list", "show", "find", "get", "all", "the", "of", "in", "and", "or",
+    "for", "to", "what", "is", "are", "with", "where", "by", "from", "each",
+}
+
+
 class BaseCrossEncoderReranker(ABC):
     """Abstract base class for Cross-Encoder table rerankers."""
 
@@ -21,8 +27,9 @@ class BaseCrossEncoderReranker(ABC):
         query: str,
         table_names: List[str],
         schema: DatabaseSchema,
+        miniaturized_reps: Optional[Dict[str, str]] = None,
     ) -> Dict[str, float]:
-        """Scores each table in table_names against the query.
+        """Scores each table in table_names against the query using miniaturized serialization templates.
         
         Returns:
             Dict mapping table_name -> calibrated score in [0.0, 1.0]
@@ -37,7 +44,13 @@ class BaseCrossEncoderReranker(ABC):
             table = schema.get_table(name)
             if not table:
                 continue
-            rep = self._format_table_representation(table, schema)
+            
+            # Prefer precomputed miniaturized template
+            if miniaturized_reps and name in miniaturized_reps:
+                rep = miniaturized_reps[name]
+            else:
+                rep = self._format_table_representation(table, schema)
+                
             pairs.append((query, rep))
             valid_tables.append(name)
 
@@ -50,29 +63,24 @@ class BaseCrossEncoderReranker(ABC):
     def _format_table_representation(
         self, table: TableMetadata, schema: DatabaseSchema
     ) -> str:
-        """Constructs rich contextual representation of table including columns and FK relationships."""
-        lines = [f"Table: {table.name}"]
-        if table.description:
-            lines.append(f"Description: {table.description}")
-
-        cols = []
-        for col in table.columns:
-            c_text = f"{col.name} ({col.data_type})"
-            if col.description:
-                c_text += f" - {col.description}"
-            cols.append(c_text)
-        lines.append(f"Columns: {', '.join(cols)}")
-
-        # Add foreign key context
+        """Fallback representation when miniaturized templates are not pre-generated."""
+        pks = [c.name for c in table.columns if c.is_primary_key]
         fks = schema.get_fk_neighbors(table.name)
-        if fks:
-            fk_strs = [
-                f"{neighbor} via ({fk.from_column} -> {fk.to_column})"
-                for neighbor, fk in fks[:4]
-            ]
-            lines.append(f"Foreign Keys: {'; '.join(fk_strs)}")
-
-        return "\n".join(lines)
+        fk_strs = [f"{neighbor} via ({fk.from_column}->{fk.to_column})" for neighbor, fk in fks[:4]]
+        
+        cols = []
+        for c in table.columns:
+            c_text = f"{c.name} ({c.data_type})"
+            if c.description:
+                c_text += f": {c.description}"
+            cols.append(c_text)
+        
+        desc_str = f" -- {table.description}" if table.description else ""
+        pk_str = ", ".join(pks) if pks else "None"
+        fk_str = "; ".join(fk_strs) if fk_strs else "None"
+        cols_str = ", ".join(cols) if cols else "None"
+        
+        return f"Table: [{table.name}{desc_str}] | PK: [{pk_str}] | FK: [{fk_str}] | Relevant Columns: [{cols_str}]"
 
 
 class SentenceTransformerCrossEncoderReranker(BaseCrossEncoderReranker):
@@ -95,7 +103,6 @@ class SentenceTransformerCrossEncoderReranker(BaseCrossEncoderReranker):
 
     def score_pairs(self, pairs: List[Tuple[str, str]]) -> List[float]:
         logits = self.model.predict(pairs, show_progress_bar=False)
-        # Apply sigmoid calibration
         scores = []
         for logit in logits:
             val = float(logit) / self.temperature
@@ -107,8 +114,18 @@ class SentenceTransformerCrossEncoderReranker(BaseCrossEncoderReranker):
 class CalibratedLexicalCrossEncoder(BaseCrossEncoderReranker):
     """Token-aware semantic & lexical cross-scoring engine with sigmoid calibration.
     
-    Provides highly calibrated scores [0.0, 1.0] without GPU or neural weight downloads.
+    Parses miniaturized templates directly:
+    Table: [Name] | PK: [Keys] | FK: [Keys] | Relevant Columns: [Cols]
     """
+
+    SYNONYMS = {
+        "customer": ["client", "user", "account"],
+        "client": ["customer", "user", "account"],
+        "spend": ["payment", "revenue", "amount", "total", "invoice", "paid"],
+        "cost": ["price", "fee", "charge", "amount"],
+        "churn": ["cancel", "cancellation", "churned", "inactive"],
+        "product": ["merchandise", "item", "sku", "good"],
+    }
 
     def __init__(self, temperature: float = 1.2):
         self.temperature = temperature
@@ -117,48 +134,75 @@ class CalibratedLexicalCrossEncoder(BaseCrossEncoderReranker):
         scores = []
         for query, doc in pairs:
             raw_logit = self._compute_token_cross_score(query, doc)
-            # Sigmoid calibration: 1 / (1 + exp(-logit / T))
             prob = 1.0 / (1.0 + math.exp(-raw_logit / self.temperature))
             scores.append(prob)
         return scores
 
     def _compute_token_cross_score(self, query: str, doc: str) -> float:
-        """Token-level cross-interaction scoring."""
-        q_tokens = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 1]
+        """Token-level cross-interaction scoring on miniaturized serialization template."""
+        all_words = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 1]
+        q_tokens = [w for w in all_words if w not in STOP_WORDS]
         if not q_tokens:
-            return -2.0
+            q_tokens = all_words or ["query"]
 
         doc_lower = doc.lower()
-        lines = doc_lower.split("\n")
-        table_line = lines[0] if len(lines) > 0 else ""
-        col_line = lines[2] if len(lines) > 2 else ""
 
-        match_count = 0
-        exact_phrase_bonus = 0.0
+        table_part = ""
+        cols_part = ""
+        if "table:" in doc_lower:
+            parts = doc_lower.split("|")
+            for p in parts:
+                p_clean = p.strip()
+                if p_clean.startswith("table:"):
+                    table_part = p_clean
+                elif "columns:" in p_clean:
+                    cols_part = p_clean
+        else:
+            table_part = doc_lower
+            cols_part = doc_lower
+
+        match_count = 0.0
+        matched_tokens = 0
 
         for tok in q_tokens:
-            # Table name match gets strong positive logit
-            if tok in table_line:
-                match_count += 3.0
-            # Column match
-            elif tok in col_line:
-                match_count += 1.8
-            # General doc match
-            elif tok in doc_lower:
-                match_count += 0.8
+            # Generate stem candidates (e.g. emails -> email, dates -> date)
+            stems = {tok}
+            if tok.endswith("s") and len(tok) > 3:
+                stems.add(tok[:-1])
+            if tok.endswith("es") and len(tok) > 4:
+                stems.add(tok[:-2])
+            
+            # Add semantic synonyms
+            syns = self.SYNONYMS.get(tok, [])
+            for syn in syns:
+                stems.add(syn)
 
-        # Exact phrase check
-        if query.lower() in doc_lower:
-            exact_phrase_bonus += 2.0
+            # Check matches across sections
+            matched = False
+            for term in stems:
+                if term in table_part:
+                    match_count += 3.5
+                    matched = True
+                    break
+                elif term in cols_part:
+                    match_count += 2.5
+                    matched = True
+                    break
+                elif term in doc_lower:
+                    match_count += 1.2
+                    matched = True
+                    break
 
-        # Coverage ratio of query terms
-        term_coverage = sum(1 for t in q_tokens if t in doc_lower) / len(q_tokens)
+            if matched:
+                matched_tokens += 1
+
+        # Exact query match check
+        exact_bonus = 2.0 if query.lower() in doc_lower else 0.0
+
+        term_coverage = matched_tokens / len(q_tokens)
         
-        # Logit calculation centered around zero:
-        # High match -> logit > 2.0 (prob > 0.85)
-        # Moderate match -> logit ~ 0.5 (prob ~ 0.6)
-        # Low/no match -> logit < -2.0 (prob < 0.15)
-        raw_logit = (match_count * 0.8) + (term_coverage * 2.5) + exact_phrase_bonus - 3.2
+        # Logit calculation centered around decision boundary
+        raw_logit = (match_count * 0.9) + (term_coverage * 3.0) + exact_bonus - 2.8
         return raw_logit
 
 
@@ -174,7 +218,6 @@ def create_cross_encoder_reranker(
     elif backend == "fast" or backend == "mock":
         return CalibratedLexicalCrossEncoder()
 
-    # "auto" mode: check if sentence_transformers is available
     try:
         import sentence_transformers  # noqa: F401
         return SentenceTransformerCrossEncoderReranker(
