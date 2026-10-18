@@ -66,7 +66,13 @@ class SchemaLoader:
         table_names = data.get("table_names_original", data.get("table_names", []))
         col_names = data.get("column_names_original", data.get("column_names", []))
         col_types = data.get("column_types", [])
-        primary_keys = set(data.get("primary_keys", []))
+        raw_pks = data.get("primary_keys", [])
+        primary_keys = set()
+        for pk in raw_pks:
+            if isinstance(pk, (list, tuple)):
+                primary_keys.update(pk)
+            elif isinstance(pk, int):
+                primary_keys.add(pk)
         raw_fks = data.get("foreign_keys", [])
 
         # col_names is [[table_idx, col_name], ...]
