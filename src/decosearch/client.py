@@ -1,10 +1,12 @@
-"""Groq API client wrapper with model routing, JSON extraction, and offline fallback."""
-
 import json
+import logging
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional
 from groq import Groq
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_GROQ_API_KEY = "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"
 MODEL_FAST = "openai/gpt-oss-20b"
@@ -115,29 +117,48 @@ class GroqClientWrapper:
         if response_format_json:
             kwargs["response_format"] = {"type": "json_object"}
 
-        try:
-            resp = self.client.chat.completions.create(**kwargs)
-            return resp.choices[0].message.content or ""
-        except Exception as e:
-            err_str = str(e)
-            # If Groq strict JSON validation failed due to token limits, retry without response_format
-            if "json_validate_failed" in err_str and "response_format" in kwargs:
-                try:
-                    kwargs_fallback = dict(kwargs)
-                    kwargs_fallback.pop("response_format", None)
-                    resp = self.client.chat.completions.create(**kwargs_fallback)
-                    return resp.choices[0].message.content or ""
-                except Exception:
-                    pass
-            # If Groq reports token limit exceedance, retry with 500 tokens
-            if "limit" in err_str.lower() and effective_max_tokens > 500:
-                try:
-                    kwargs["max_tokens"] = 500
-                    resp = self.client.chat.completions.create(**kwargs)
-                    return resp.choices[0].message.content or ""
-                except Exception:
-                    pass
-            raise RuntimeError(f"Groq API call failed on model '{target_model}': {e}") from e
+        for attempt in range(4):
+            try:
+                resp = self.client.chat.completions.create(**kwargs)
+                return resp.choices[0].message.content or ""
+            except Exception as e:
+                err_str = str(e)
+                # Rate limit retry handling (429)
+                if "429" in err_str or "rate_limit" in err_str.lower():
+                    retry_wait = 3.0 * (attempt + 1)
+                    match_s = re.search(r"try again in ([\d\.]+)s", err_str)
+                    match_ms = re.search(r"try again in ([\d\.]+)ms", err_str)
+                    if match_s:
+                        retry_wait = max(retry_wait, float(match_s.group(1)) + 1.0)
+                    elif match_ms:
+                        retry_wait = max(retry_wait, (float(match_ms.group(1)) / 1000.0) + 1.0)
+                    logger.warning(
+                        f"Rate limit 429 on {target_model} (attempt {attempt+1}/4). Sleeping {retry_wait:.1f}s before retry..."
+                    )
+                    time.sleep(retry_wait)
+                    continue
+
+                # If Groq strict JSON validation failed due to token limits, retry without response_format
+                if "json_validate_failed" in err_str and "response_format" in kwargs:
+                    try:
+                        kwargs_fallback = dict(kwargs)
+                        kwargs_fallback.pop("response_format", None)
+                        resp = self.client.chat.completions.create(**kwargs_fallback)
+                        return resp.choices[0].message.content or ""
+                    except Exception:
+                        pass
+
+                # If Groq reports token limit exceedance, retry with 500 tokens
+                if "limit" in err_str.lower() and effective_max_tokens > 500:
+                    try:
+                        kwargs["max_tokens"] = 500
+                        resp = self.client.chat.completions.create(**kwargs)
+                        return resp.choices[0].message.content or ""
+                    except Exception:
+                        pass
+
+                if attempt == 3:
+                    raise RuntimeError(f"Groq API call failed on model '{target_model}': {e}") from e
 
     def _mock_fallback(self, prompt: str, model: str) -> str:
         """Deterministic mock response for offline unit testing."""

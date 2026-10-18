@@ -45,33 +45,32 @@ class SQLiteDDLSerializer:
             col_pruning: Optional[ColumnPruningResult] = pruning_result.column_pruning.get(t_name)
             
             # Determine which columns to include in DDL
-            if col_pruning:
-                # Primary keys + Foreign keys + Relevant columns (pruned columns are omitted!)
-                immune_keys = set(col_pruning.primary_keys)
-                for fk_str in col_pruning.foreign_keys:
-                    col_name = fk_str.split("->")[0].split("<-")[0].strip()
-                    immune_keys.add(col_name)
-
-                # Extract relevant column base names
-                rel_col_names = {c.split()[0].split("(")[0].strip() for c in col_pruning.relevant_columns}
-                surviving_names = immune_keys.union(rel_col_names)
-
-                surviving_cols = [c for c in table.columns if c.name in surviving_names]
+            if col_pruning and col_pruning.pruned_columns:
+                # Omit strictly pruned columns; preserve all immune keys and relevant columns
+                pruned_set = set(col_pruning.pruned_columns)
+                surviving_cols = [c for c in table.columns if c.name not in pruned_set]
             else:
                 surviving_cols = table.columns
 
             col_defs = []
             for col in surviving_cols:
                 col_type = col.data_type.upper() if col.data_type else "TEXT"
-                line = f"  {col.name} {col_type}"
+                # Backtick quote identifier if containing spaces, parens, hyphens, or slashes
+                if any(char in col.name for char in " ()/-"):
+                    col_id = f"`{col.name}`"
+                else:
+                    col_id = col.name
+
+                line = f"  {col_id} {col_type}"
                 if col.is_primary_key:
                     line += " PRIMARY KEY"
                 if col.description:
                     line += f" /* {col.description} */"
                 col_defs.append(line)
 
+            t_id = f"`{t_name}`" if any(char in t_name for char in " ()/-") else t_name
             body = ",\n".join(col_defs)
-            lines.append(f"CREATE TABLE {t_name} (\n{body}\n);")
+            lines.append(f"CREATE TABLE {t_id} (\n{body}\n);")
 
         # Foreign Key constraints among surviving tables
         table_set = {t.lower() for t in table_names}
