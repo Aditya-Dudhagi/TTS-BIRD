@@ -8,11 +8,9 @@ from groq import Groq
 
 logger = logging.getLogger(__name__)
 
-<<<<<<< Updated upstream
-DEFAULT_GROQ_API_KEY = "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"
-=======
+
 DEFAULT_GROQ_API_KEY = os.getenv("API_KEY")
->>>>>>> Stashed changes
+
 MODEL_FAST = "openai/gpt-oss-20b"
 MODEL_REASONING = "qwen/qwen3.8-27b"
 
