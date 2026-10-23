@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pytest
 
+from dotenv import load_dotenv
 from confidence_pruner.pipeline import ConfidenceGatedPruner
 from confidence_pruner.schema.loader import SchemaLoader
 from decosearch.client import GroqClientWrapper, MODEL_FAST, MODEL_REASONING
@@ -12,6 +13,8 @@ from decosearch.judger import LLMJudger
 from decosearch.pipeline import DecoSearchPipeline
 from decosearch.types import BranchUsed, QueryComplexity
 
+load_dotenv()
+
 # Benchmark database path
 DB_PATH = Path(__file__).parent.parent / "examples" / "enterprise.sqlite"
 SCHEMA_PATH = Path(__file__).parent.parent / "examples" / "enterprise_schema.json"
@@ -19,7 +22,7 @@ SCHEMA_PATH = Path(__file__).parent.parent / "examples" / "enterprise_schema.jso
 
 @pytest.fixture(scope="module")
 def live_groq_client():
-    api_key = os.getenv("GROQ_API_KEY", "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")
+    api_key = os.getenv("API_KEY")
     return GroqClientWrapper(api_key=api_key, offline_mode=False)
 
 

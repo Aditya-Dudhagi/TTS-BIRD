@@ -12,6 +12,7 @@ htmlcov/
 dist/
 build/
 .DS_Store
+.env
 
 # Benchmark datasets, large zips, and eval output
 *.zip
