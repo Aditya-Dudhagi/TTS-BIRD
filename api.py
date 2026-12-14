@@ -1,4 +1,3 @@
-import os
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -8,6 +7,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from decosearch.client import (
+    GroqAPIError,
+    GroqAuthenticationError,
+    GroqModelError,
+)
+from decosearch.config import get_groq_api_key, groq_key_unavailable_message
 from src.confidence_pruner.pipeline import ConfidenceGatedPruner
 from src.confidence_pruner.schema.loader import SchemaLoader
 from src.confidence_pruner.types import RoutingDecision
@@ -89,7 +94,7 @@ def serialize_schema() -> Dict[str, Any]:
 
 @app.get("/api/health")
 def health():
-    groq_configured = bool(os.getenv("GROQ_API_KEY") or os.getenv("API_KEY"))
+    groq_configured = bool(get_groq_api_key())
     return {
         "status": "healthy",
         "database": str(DB_PATH),
@@ -115,18 +120,25 @@ def run_query(payload: QueryRequest):
     query_id = str(uuid.uuid4())
     pruning = pruner.prune(payload.question, evidence=payload.evidence)
 
-    groq_configured = bool(os.getenv("GROQ_API_KEY") or os.getenv("API_KEY"))
+    groq_configured = bool(get_groq_api_key())
     deco = None
     deco_payload: Optional[Dict[str, Any]] = None
 
     if pruning.routing_decision == RoutingDecision.DECO_SEARCH:
         if groq_configured:
-            deco = DecoSearchPipeline(db_path=str(DB_PATH)).run(
-                question=payload.question,
-                schema=schema,
-                pruning_result=pruning,
-                evidence=payload.evidence,
-            )
+            try:
+                deco = DecoSearchPipeline(db_path=str(DB_PATH)).run(
+                    question=payload.question,
+                    schema=schema,
+                    pruning_result=pruning,
+                    evidence=payload.evidence,
+                )
+            except GroqAuthenticationError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            except GroqModelError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            except GroqAPIError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
             deco_payload = deco.model_dump(mode="json")
         else:
             deco_payload = {
@@ -143,7 +155,7 @@ def run_query(payload: QueryRequest):
                 "escalate_to_spider_agent": False,
                 "escalation_reason": "Groq API key not configured",
                 "locked_subgraph_tables": pruning.selected_tables,
-                "unavailable_reason": "Set GROQ_API_KEY to enable LLM SQL generation.",
+                "unavailable_reason": groq_key_unavailable_message(),
             }
     else:
         deco_payload = {
@@ -161,6 +173,24 @@ def run_query(payload: QueryRequest):
         name: score.model_dump(mode="json")
         for name, score in pruning.detailed_scores.items()
     }
+    execution_result = deco_payload.get("execution_result")
+    generated_sql = (
+        (execution_result or {}).get("executed_sql")
+        or deco_payload.get("generated_sql")
+        or ""
+    )
+    execution_status = (
+        "NOT_EXECUTED"
+        if execution_result is None
+        else "SUCCESS" if execution_result.get("success") else "FAILED"
+    )
+    query_results = None
+    if execution_result is not None:
+        query_results = {
+            "column_names": execution_result.get("column_names", []),
+            "rows": execution_result.get("rows", []),
+            "row_count": execution_result.get("row_count", 0),
+        }
     column_pruning = {
         name: result.model_dump(mode="json")
         for name, result in pruning.column_pruning.items()
@@ -170,6 +200,10 @@ def run_query(payload: QueryRequest):
     response = {
         "query_id": query_id,
         "question": payload.question,
+        "generated_sql": generated_sql,
+        "execution_status": execution_status,
+        "execution_error": (execution_result or {}).get("error_message"),
+        "query_results": query_results,
         "selected_tables": pruning.selected_tables,
         "bridge_tables": pruning.bridge_tables,
         "retrieval_results": detailed_scores,

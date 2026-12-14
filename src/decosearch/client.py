@@ -1,18 +1,40 @@
 import json
 import logging
-import os
 import re
 import time
 from typing import Any, Dict, List, Optional
-from groq import Groq
+
+from groq import (
+    APIConnectionError as GroqSDKConnectionError,
+    APIStatusError as GroqSDKStatusError,
+    AuthenticationError as GroqSDKAuthenticationError,
+    Groq,
+    NotFoundError as GroqSDKNotFoundError,
+    RateLimitError as GroqSDKRateLimitError,
+)
+
+from .config import get_groq_api_key, groq_key_unavailable_message
 
 logger = logging.getLogger(__name__)
 
-
-DEFAULT_GROQ_API_KEY = os.getenv("API_KEY")
-
 MODEL_FAST = "openai/gpt-oss-20b"
 MODEL_REASONING = "qwen/qwen3.8-27b"
+
+
+class GroqConfigurationError(RuntimeError):
+    """Raised when live Groq use is requested without a configured API key."""
+
+
+class GroqAuthenticationError(RuntimeError):
+    """Raised when Groq rejects the configured API key."""
+
+
+class GroqModelError(RuntimeError):
+    """Raised when Groq does not recognize a configured model."""
+
+
+class GroqAPIError(RuntimeError):
+    """Raised when a Groq request fails for another upstream reason."""
 
 
 def extract_json_from_response(text: str) -> Dict[str, Any]:
@@ -79,10 +101,12 @@ class GroqClientWrapper:
         default_model: str = MODEL_FAST,
         offline_mode: bool = False,
     ):
-        self.api_key = api_key or os.getenv("GROQ_API_KEY", DEFAULT_GROQ_API_KEY)
+        self.api_key = api_key or get_groq_api_key()
         self.default_model = default_model
         self.offline_mode = offline_mode
-        if not self.offline_mode and self.api_key:
+        if not self.offline_mode and not self.api_key:
+            raise GroqConfigurationError(groq_key_unavailable_message())
+        if not self.offline_mode:
             self.client: Optional[Groq] = Groq(api_key=self.api_key)
         else:
             self.client = None
@@ -99,8 +123,10 @@ class GroqClientWrapper:
         """Sends chat completion to Groq with greedy decoding T=0."""
         target_model = model or self.default_model
 
-        if self.offline_mode or self.client is None:
+        if self.offline_mode:
             return self._mock_fallback(prompt, target_model)
+        if self.client is None:
+            raise GroqConfigurationError(groq_key_unavailable_message())
 
         messages = []
         if system_prompt:
@@ -125,8 +151,19 @@ class GroqClientWrapper:
                 return resp.choices[0].message.content or ""
             except Exception as e:
                 err_str = str(e)
+                if isinstance(e, GroqSDKAuthenticationError):
+                    raise GroqAuthenticationError(
+                        "Groq rejected the configured API key (HTTP 401). "
+                        "Verify GROQ_API_KEY and restart the backend."
+                    ) from e
+                if isinstance(e, GroqSDKNotFoundError) or self._is_invalid_model_error(e):
+                    raise GroqModelError(
+                        f"Groq does not recognize model '{target_model}'. "
+                        "Check the configured model name against the Groq models API."
+                    ) from e
+
                 # Rate limit retry handling (429)
-                if "429" in err_str or "rate_limit" in err_str.lower():
+                if isinstance(e, GroqSDKRateLimitError) or "429" in err_str or "rate_limit" in err_str.lower():
                     retry_wait = 3.0 * (attempt + 1)
                     match_s = re.search(r"try again in ([\d\.]+)s", err_str)
                     match_ms = re.search(r"try again in ([\d\.]+)ms", err_str)
@@ -135,9 +172,14 @@ class GroqClientWrapper:
                     elif match_ms:
                         retry_wait = max(retry_wait, (float(match_ms.group(1)) / 1000.0) + 1.0)
                     logger.warning(
-                        f"Rate limit 429 on {target_model} (attempt {attempt+1}/4). Sleeping {retry_wait:.1f}s before retry..."
+                        f"Groq rate limit on {target_model} "
+                        f"(attempt {attempt + 1}/4); retrying after {retry_wait:.1f}s."
                     )
                     time.sleep(retry_wait)
+                    if attempt == 3:
+                        raise GroqAPIError(
+                            f"Groq rate limit persisted after {attempt + 1} attempts."
+                        ) from e
                     continue
 
                 # If Groq strict JSON validation failed due to token limits, retry without response_format
@@ -160,7 +202,29 @@ class GroqClientWrapper:
                         pass
 
                 if attempt == 3:
-                    raise RuntimeError(f"Groq API call failed on model '{target_model}': {e}") from e
+                    if isinstance(e, GroqSDKConnectionError):
+                        raise GroqAPIError(
+                            "Could not connect to Groq. Check network connectivity and Groq service status."
+                        ) from e
+                    if isinstance(e, GroqSDKStatusError):
+                        raise GroqAPIError(
+                            f"Groq request failed with HTTP {e.status_code} on model '{target_model}'."
+                        ) from e
+                    raise GroqAPIError(
+                        f"Groq request failed on model '{target_model}' "
+                        f"({type(e).__name__})."
+                    ) from e
+
+    @staticmethod
+    def _is_invalid_model_error(error: Exception) -> bool:
+        status_code = getattr(error, "status_code", None)
+        if status_code != 400:
+            return False
+        message = str(error).lower()
+        return "model" in message and any(
+            phrase in message
+            for phrase in ("not found", "does not exist", "unsupported", "invalid")
+        )
 
     def _mock_fallback(self, prompt: str, model: str) -> str:
         """Deterministic mock response for offline unit testing."""

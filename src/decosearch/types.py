@@ -27,6 +27,7 @@ class ExecutionResult(BaseModel):
     row_count: int = 0
     error_message: Optional[str] = None
     execution_time_ms: float = 0.0
+    executed_sql: Optional[str] = None
 
 
 class DAGNode(BaseModel):

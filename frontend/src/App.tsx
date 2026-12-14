@@ -140,7 +140,7 @@ function App() {
           {page === 'Overview' && <Overview schema={schema} setPage={setPage} history={history} />}
           {page === 'Query Playground' && (
             <Playground query={query} setQuery={setQuery} runQuery={runQuery} loading={loading}
-              result={result} error={error} sampleQueries={sampleQueries} mode={mode} />
+              result={result} error={error} sampleQueries={sampleQueries} mode={mode} notify={notify} />
           )}
           {page === 'Pipeline Explorer' && <PipelineExplorer result={result} />}
           {page === 'Schema Explorer' && <SchemaExplorer schema={schema} />}
@@ -203,9 +203,24 @@ function Overview({ schema, setPage, history }: { schema: SchemaResponse | null;
   </>
 }
 
-function Playground({ query,setQuery,runQuery,loading,result,error,sampleQueries,mode }:
-  { query:string,setQuery:(v:string)=>void,runQuery:(v?:string)=>void,loading:boolean,result:QueryResponse|null,error:string,sampleQueries:string[],mode:string }) {
+function Playground({ query,setQuery,runQuery,loading,result,error,sampleQueries,mode,notify }:
+  { query:string,setQuery:(v:string)=>void,runQuery:(v?:string)=>void,loading:boolean,result:QueryResponse|null,error:string,sampleQueries:string[],mode:string,notify:(v:string)=>void }) {
   const execution = result?.deco_search?.execution_result
+  const sql = result?.generated_sql ?? result?.deco_search?.generated_sql ?? ''
+  const executionStatus = result?.execution_status ?? (execution ? execution.success ? 'SUCCESS' : 'FAILED' : 'NOT_EXECUTED')
+  const queryResults = result?.query_results ?? (execution ? {
+    column_names: execution.column_names,
+    rows: execution.rows,
+    row_count: execution.row_count,
+  } : null)
+  const copySql = async () => {
+    try {
+      await navigator.clipboard.writeText(sql)
+      notify('SQL copied')
+    } catch {
+      notify('Unable to copy SQL')
+    }
+  }
   const stages = [
     ['Hybrid retrieval', !!result], ['Knee cutoff', !!result], ['FK graph expansion', !!result],
     ['Column pruning', !!result], ['Cross-encoder', !!result], ['Confidence gate', !!result],
@@ -228,9 +243,18 @@ function Playground({ query,setQuery,runQuery,loading,result,error,sampleQueries
         </div>
         <div className="examples">{sampleQueries.map(s=><button className="example-chip" key={s} onClick={()=>setQuery(s)}>{s}</button>)}</div>
         {error && <div className="panel" style={{marginTop:12,borderColor:'#70404a',color:'#d59aa3'}}>{error}</div>}
-        {execution?.success && <div className="panel" style={{marginTop:12}}>
-          <div className="panel-header"><div><div className="panel-title">Execution results</div><div className="panel-subtitle">{execution.row_count} rows · {execution.execution_time_ms} ms</div></div></div>
-          <div className="result-table-wrap"><table className="data-table"><thead><tr>{execution.column_names.map(c=><th key={c}>{c}</th>)}</tr></thead><tbody>{execution.rows.map((r,i)=><tr key={i}>{r.map((v:any,j:number)=><td key={j}>{String(v)}</td>)}</tr>)}</tbody></table></div>
+        {result && <div className="panel generated-sql-panel" style={{marginTop:12}}>
+          <div className="panel-header">
+            <div><div className="panel-title">Generated SQL</div><div className={`execution-status ${executionStatus.toLowerCase()}`}>{executionStatus}</div></div>
+            <button className="secondary-button" onClick={copySql} disabled={!sql}><Copy size={13}/>Copy SQL</button>
+          </div>
+          {sql ? <pre className="generated-sql"><code>{highlightSql(sql)}</code></pre> : <div className="empty-state">No SQL was generated for this request.</div>}
+          {executionStatus === 'SUCCESS' && queryResults && <div className="panel-header results-header">
+            <div><div className="panel-title">Execution results</div><div className="panel-subtitle">{queryResults.row_count} rows{execution ? ` · ${execution.execution_time_ms} ms` : ''}</div></div>
+          </div>}
+          {executionStatus === 'SUCCESS' && queryResults && queryResults.column_names.length > 0 && <div className="result-table-wrap"><table className="data-table"><thead><tr>{queryResults.column_names.map(c=><th key={c}>{c}</th>)}</tr></thead><tbody>{queryResults.rows.map((r,i)=><tr key={i}>{r.map((v:any,j:number)=><td key={j}>{String(v)}</td>)}</tr>)}</tbody></table></div>}
+          {executionStatus === 'FAILED' && <div className="execution-error">{result.execution_error || execution?.error_message || result.deco_search?.unavailable_reason || 'SQL execution failed.'}</div>}
+          {executionStatus === 'NOT_EXECUTED' && result.deco_search?.unavailable_reason && <div className="execution-error">{result.deco_search.unavailable_reason}</div>}
         </div>}
       </div>
       <div className="right-stack">
@@ -249,6 +273,20 @@ function Playground({ query,setQuery,runQuery,loading,result,error,sampleQueries
       </div>
     </div>
   </>
+}
+
+function highlightSql(sql:string) {
+  const tokenPattern = /(--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|\b(?:SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|ON|AS|WITH|RECURSIVE|UNION|ALL|GROUP|BY|ORDER|HAVING|LIMIT|OFFSET|DISTINCT|AND|OR|NOT|NULL|IS|IN|EXISTS|CASE|WHEN|THEN|ELSE|END|ASC|DESC|CREATE|TABLE|INSERT|UPDATE|DELETE)\b|\b\d+(?:\.\d+)?\b)/gi
+  const parts = sql.split(tokenPattern)
+  return parts.map((part, index) => {
+    if (/^(--|\/\*)/.test(part)) return <span className="sql-comment" key={index}>{part}</span>
+    if (part.startsWith("'")) return <span className="sql-string" key={index}>{part}</span>
+    if (/^\d/.test(part)) return <span className="sql-number" key={index}>{part}</span>
+    if (/^(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|ON|AS|WITH|RECURSIVE|UNION|ALL|GROUP|BY|ORDER|HAVING|LIMIT|OFFSET|DISTINCT|AND|OR|NOT|NULL|IS|IN|EXISTS|CASE|WHEN|THEN|ELSE|END|ASC|DESC|CREATE|TABLE|INSERT|UPDATE|DELETE)$/i.test(part)) {
+      return <span className="sql-keyword" key={index}>{part}</span>
+    }
+    return part
+  })
 }
 
 function PipelineExplorer({ result }: { result: QueryResponse | null }) {
@@ -327,8 +365,9 @@ function SchemaExplorer({ schema }: { schema: SchemaResponse | null }) {
 
 function SQLInspector({ result,history,notify }: { result:QueryResponse|null;history:QueryResponse[];notify:(v:string)=>void }) {
   const [tab,setTab]=useState('Generated SQL')
-  const sql=result?.deco_search?.generated_sql||''
+  const sql=result?.generated_sql ?? result?.deco_search?.execution_result?.executed_sql ?? result?.deco_search?.generated_sql ?? ''
   const exec=result?.deco_search?.execution_result
+  const executionStatus=result?.execution_status ?? (exec ? exec.success ? 'SUCCESS' : 'FAILED' : 'NOT_EXECUTED')
   const copy=async()=>{ await navigator.clipboard.writeText(sql);notify('SQL copied') }
   return <>
     <PageHead title="SQL Inspector" description="Inspect generated and executed SQL with actual execution status and results." />
@@ -337,7 +376,7 @@ function SQLInspector({ result,history,notify }: { result:QueryResponse|null;his
         <div className="sql-tabs">{['Generated SQL','Final SQL','Refinement history'].map(t=><button key={t} className={`sql-tab ${tab===t?'active':''}`} onClick={()=>setTab(t)}>{t}</button>)}</div>
         <div className="editor">{tab==='Refinement history'?'No refinement history returned by the backend.':sql||'Run a live query or switch to Simulated Demo mode.'}</div>
         <div className="panel" style={{marginTop:12}}>
-          <div className="panel-header"><div><div className="panel-title">Execution results</div><div className="panel-subtitle">{exec?`${exec.row_count} rows · ${exec.execution_time_ms} ms`: 'Not executed'}</div></div><button className="secondary-button" onClick={copy}><Copy size={13}/>Copy SQL</button></div>
+          <div className="panel-header"><div><div className="panel-title">Execution results</div><div className="panel-subtitle">{executionStatus}{exec?` · ${exec.row_count} rows · ${exec.execution_time_ms} ms`: ''}</div></div><button className="secondary-button" onClick={copy} disabled={!sql}><Copy size={13}/>Copy SQL</button></div>
           {exec?.success?<div className="result-table-wrap"><table className="data-table"><thead><tr>{exec.column_names.map(c=><th key={c}>{c}</th>)}</tr></thead><tbody>{exec.rows.map((r,i)=><tr key={i}>{r.map((v:any,j:number)=><td key={j}>{String(v)}</td>)}</tr>)}</tbody></table></div>:<div className="empty-state">{exec?.error_message||result?.deco_search?.unavailable_reason||'No execution result available'}</div>}
         </div>
       </div>

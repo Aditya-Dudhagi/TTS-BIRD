@@ -52,6 +52,7 @@ def test_db_and_schema():
         ],
     )
     conn.commit()
+    cur.close()
     conn.close()
 
     schema = DatabaseSchema(
@@ -162,6 +163,7 @@ def test_pipeline_simple_branch_a_pass(test_db_and_schema):
     assert res.branch_a_error is None
     assert res.execution_result.success is True
     assert res.execution_result.rows == [("Lewis Hamilton",)]
+    assert res.generated_sql == res.execution_result.executed_sql
     assert res.escalate_to_spider_agent is False
 
 
@@ -253,6 +255,7 @@ def test_pipeline_refiner_budget_cap_escalates_to_spider_agent(test_db_and_schem
     assert res.refinement_iterations == 3
     assert len(res.refinement_history) == 3
     assert res.execution_result.success is False
+    assert res.generated_sql == res.execution_result.executed_sql
     assert res.escalate_to_spider_agent is True
     assert "Execution failed after maximum 3 refinement attempts" in res.escalation_reason
     # Locked subgraph must be preserved without re-retrieval

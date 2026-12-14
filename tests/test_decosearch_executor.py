@@ -48,6 +48,7 @@ def temp_sqlite_db():
         ],
     )
     conn.commit()
+    cur.close()
     conn.close()
 
     yield path
@@ -75,6 +76,7 @@ def test_sqlite_executor_success(temp_sqlite_db):
     assert result.rows == [(1, "Alice Smith"), (3, "Charlie Brown")]
     assert result.error_message is None
     assert result.execution_time_ms >= 0.0
+    assert result.executed_sql == query
 
 
 def test_sqlite_executor_operational_error(temp_sqlite_db):
@@ -87,6 +89,7 @@ def test_sqlite_executor_operational_error(temp_sqlite_db):
     assert "no such column" in result.error_message.lower()
     assert result.rows == []
     assert result.row_count == 0
+    assert result.executed_sql == query
 
 
 def test_sqlite_executor_syntax_error(temp_sqlite_db):

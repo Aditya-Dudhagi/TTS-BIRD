@@ -91,15 +91,19 @@ $env:GROQ_API_KEY="your-groq-api-key"
 
 Do not add the real key to source code or commit it to Git.
 
-### Optional API_KEY compatibility
+### Existing `API_KEY` compatibility
 
-The project also supports `API_KEY` in some Python code:
+The backend loads the project-root `.env` before importing the Groq client. It
+uses `GROQ_API_KEY` as the canonical setting and accepts an existing `API_KEY`
+entry as a compatibility alias, so you do not need to overwrite your `.env`
+file. For new configurations, use:
 
 ```powershell
-$env:API_KEY="your-groq-api-key"
+$env:GROQ_API_KEY="your-groq-api-key"
 ```
 
-Prefer `GROQ_API_KEY` for normal backend/API use.
+Environment variables take precedence over values in `.env`. Restart the
+backend after changing either setting.
 
 ### Check that the key is configured
 
@@ -216,7 +220,6 @@ Live Groq tests require an API key and may make external API calls. Set it befor
 
 ```powershell
 $env:GROQ_API_KEY="your-groq-api-key"
-$env:API_KEY="your-groq-api-key"
 $env:PYTHONPATH="src"
 python -m pytest tests\test_decosearch_live_groq.py -v
 ```

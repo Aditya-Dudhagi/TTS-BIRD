@@ -48,6 +48,9 @@ class SQLiteExecutor:
 
         clean_sql = sanitize_sql(query)
         start_time = time.perf_counter()
+        executed_sql: Optional[str] = None
+        conn: Optional[sqlite3.Connection] = None
+        cursor: Optional[sqlite3.Cursor] = None
 
         try:
             # Connect in URI read-only mode where possible to prevent accidental writes
@@ -60,6 +63,7 @@ class SQLiteExecutor:
 
             with conn:
                 cursor = conn.cursor()
+                executed_sql = clean_sql
                 cursor.execute(clean_sql)
                 
                 # Fetch column names
@@ -72,6 +76,7 @@ class SQLiteExecutor:
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
             return ExecutionResult(
                 success=True,
+                executed_sql=executed_sql,
                 rows=rows,
                 column_names=columns,
                 row_count=row_count,
@@ -82,6 +87,7 @@ class SQLiteExecutor:
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
             return ExecutionResult(
                 success=False,
+                executed_sql=executed_sql,
                 error_message=f"sqlite3.OperationalError: {str(e)}",
                 execution_time_ms=round(elapsed_ms, 2),
             )
@@ -89,6 +95,7 @@ class SQLiteExecutor:
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
             return ExecutionResult(
                 success=False,
+                executed_sql=executed_sql,
                 error_message=f"sqlite3.DatabaseError: {str(e)}",
                 execution_time_ms=round(elapsed_ms, 2),
             )
@@ -96,6 +103,12 @@ class SQLiteExecutor:
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
             return ExecutionResult(
                 success=False,
+                executed_sql=executed_sql,
                 error_message=f"{type(e).__name__}: {str(e)}",
                 execution_time_ms=round(elapsed_ms, 2),
             )
+        finally:
+            if cursor is not None:
+                cursor.close()
+            if conn is not None:
+                conn.close()

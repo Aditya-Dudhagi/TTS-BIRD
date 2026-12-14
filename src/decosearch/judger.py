@@ -2,7 +2,15 @@
 
 import logging
 from typing import Optional
-from decosearch.client import GroqClientWrapper, MODEL_FAST, extract_json_from_response
+from decosearch.client import (
+    GroqAPIError,
+    GroqAuthenticationError,
+    GroqClientWrapper,
+    GroqConfigurationError,
+    GroqModelError,
+    MODEL_FAST,
+    extract_json_from_response,
+)
 from decosearch.prompts.judger_prompt import build_judger_prompt
 from decosearch.types import JudgerResult, QueryComplexity
 
@@ -39,10 +47,21 @@ class LLMJudger:
             data = extract_json_from_response(raw_response)
             needs_decomp = bool(data.get("needs_decomposition", False))
             reasoning = data.get("reasoning", "Decided by LLM Judger criteria.")
+        except (
+            GroqAPIError,
+            GroqAuthenticationError,
+            GroqConfigurationError,
+            GroqModelError,
+        ):
+            raise
         except Exception as e:
-            logger.warning(f"LLM Judger API call failed: {e}. Defaulting to Direct SQL (Branch A).")
+            logger.warning(
+                "LLM Judger response could not be processed (%s). "
+                "Defaulting to Direct SQL (Branch A).",
+                type(e).__name__,
+            )
             needs_decomp = False
-            reasoning = f"Fallback due to Judger error: {e}"
+            reasoning = "Judger response could not be processed; using direct SQL."
 
         complexity = QueryComplexity.COMPLEX if needs_decomp else QueryComplexity.SIMPLE
 

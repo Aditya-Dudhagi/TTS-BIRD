@@ -29,6 +29,14 @@ export type SchemaResponse = {
 export type QueryResponse = {
   query_id: string
   question: string
+  generated_sql?: string
+  execution_status?: 'SUCCESS' | 'FAILED' | 'NOT_EXECUTED'
+  execution_error?: string | null
+  query_results?: {
+    column_names: string[]
+    rows: any[][]
+    row_count: number
+  } | null
   selected_tables: string[]
   bridge_tables: string[]
   retrieval_results: Record<string, any>
@@ -52,6 +60,7 @@ export type QueryResponse = {
     judger_result?: any
     execution_result?: {
       success: boolean
+      executed_sql?: string | null
       rows: any[]
       column_names: string[]
       row_count: number
